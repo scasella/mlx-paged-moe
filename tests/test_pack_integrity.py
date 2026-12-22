@@ -623,3 +623,119 @@ def test_force_rejects_dot_nul_shard_paths_mixed_gdp_and_oob_tokenizer_ranks(
             rp.repack_mistral5_mxfp4(src_dir=bad_tok, out_dir=out, force=True)
         assert (out / "slabs" / "manifest.json").read_bytes() == orig_manifest
         assert (out / "trunk.safetensors").read_bytes() == orig_trunk
+
+
+def test_resume_recovers_from_malformed_spans_and_duplicate_expert_fields(
+    source_ckpt: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Regression: malformed slab_spans or duplicate expert_fields in _repack_state.json MUST recover cleanly, not abort or skip."""
+    import shutil
+
+    out, ref = tmp_path / "base", tmp_path / "ref"
+    first, _ = sorted(source_ckpt.glob("*.safetensors"))
+    rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=ref)
+
+    orig_fsync = rp._fsync_file_path
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            rp,
+            "_fsync_file_path",
+            lambda p: (_ for _ in ()).throw(OSError("halt")) if p.name.startswith("manifest.") else orig_fsync(p),
+        )
+        with pytest.raises(OSError, match="halt"):
+            rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=out)
+
+    for case in ("malformed_spans", "duplicate_expert_fields"):
+        dest = tmp_path / case
+        shutil.copytree(out, dest)
+        st_p = dest / "slabs" / "_repack_state.json"
+        st = json.loads(st_p.read_text())
+        if case == "malformed_spans":
+            st["shards"][first.name]["slab_spans"] = ["not-a-span"]
+        else:
+            st["shards"][first.name]["expert_fields"].append(list(st["shards"][first.name]["expert_fields"][0]))
+        st_p.write_text(json.dumps(st))
+        rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=dest)
+        assert _slab_bytes(dest) == _slab_bytes(ref)
+
+
+def test_force_preserves_pack_on_missing_shard_dangling_symlink_and_c1_control(
+    source_ckpt: Path, tmp_path: Path
+):
+    """Regression: missing local shard, dangling symlink, and C1 U+0085 control char MUST fail BEFORE --force deletes live pack."""
+    import os
+
+    out = tmp_path / "out"
+    rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=out)
+    orig_manifest = (out / "slabs" / "manifest.json").read_bytes()
+    orig_trunk = (out / "trunk.safetensors").read_bytes()
+
+    # 1. Missing required local shard
+    miss_src = tmp_path / "missing_shard"
+    _build_synthetic_mistral5_checkpoint(miss_src, seed=41)
+    _, second = sorted(miss_src.glob("*.safetensors"))
+    second.unlink()
+    with pytest.raises(FileNotFoundError, match="missing before --force"):
+        rp.repack_mistral5_mxfp4(src_dir=miss_src, out_dir=out, force=True)
+    assert (out / "slabs" / "manifest.json").read_bytes() == orig_manifest
+    assert (out / "trunk.safetensors").read_bytes() == orig_trunk
+
+    # 2. Dangling symlink for required shard
+    os.symlink(miss_src / "does_not_exist.safetensors", second)
+    with pytest.raises(FileNotFoundError, match="dangling symlink"):
+        rp.repack_mistral5_mxfp4(src_dir=miss_src, out_dir=out, force=True)
+    assert (out / "slabs" / "manifest.json").read_bytes() == orig_manifest
+    assert (out / "trunk.safetensors").read_bytes() == orig_trunk
+
+    # 3. Embedded C1 control character (U+0085 NEL)
+    c1_src = tmp_path / "c1_ctrl"
+    _build_synthetic_mistral5_checkpoint(c1_src, seed=42)
+    idx_p = c1_src / "consolidated.safetensors.index.json"
+    idx_d = json.loads(idx_p.read_text())
+    idx_d["weight_map"]["norm.weight"] = "consolidated\u0085-00001.safetensors"
+    idx_p.write_text(json.dumps(idx_d))
+    with pytest.raises(ValueError, match="Unsafe shard path"):
+        rp.repack_mistral5_mxfp4(src_dir=c1_src, out_dir=out, force=True)
+    assert (out / "slabs" / "manifest.json").read_bytes() == orig_manifest
+    assert (out / "trunk.safetensors").read_bytes() == orig_trunk
+
+
+def test_session_tokenizer_enforces_model_vocab_size_and_trailing_ranks(
+    source_ckpt: Path, tmp_path: Path
+):
+    """Regression: TekkenChatTokenizer and ConversationSession MUST enforce params.vocab_size and trailing vocab ranks."""
+    from mlx_paged_moe.session import ConversationSession, TekkenChatTokenizer
+
+    out = tmp_path / "out_tok"
+    rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=out)
+
+    # 1. Trailing out-of-range vocab rank rejected by TekkenChatTokenizer directly
+    bad_trail_dir = tmp_path / "bad_trail"
+    bad_trail_dir.mkdir()
+    tok_d = json.loads((out / "tekken.json").read_text())
+    tok_d["vocab"].append({"rank": 99999, "token_bytes": "AA==", "token_str": None})
+    (bad_trail_dir / "tekken.json").write_text(json.dumps(tok_d))
+    with pytest.raises(ValueError, match="out of range"):
+        TekkenChatTokenizer(bad_trail_dir / "tekken.json")
+
+    # 2. Larger tokenizer (default_vocab_size=768) rejected against 512-token sibling params.json AND ConversationSession
+    big_tok_dir = tmp_path / "big_tok"
+    big_tok_dir.mkdir()
+    big_tok = json.loads((out / "tekken.json").read_text())
+    big_tok["config"]["default_vocab_size"] = 768
+    big_tok["config"]["num_vocab_tokens"] = 768
+    big_tok["config"]["default_num_special_tokens"] = 512
+    (big_tok_dir / "tekken.json").write_text(json.dumps(big_tok))
+    # Standalone (no params.json) initializes cleanly with vocab_size=768...
+    standalone_tok = TekkenChatTokenizer(big_tok_dir / "tekken.json")
+    # ...but ConversationSession MUST reject it against the 512-token model!
+    lm, store, paged = load_paged_mistral5(out, slots_per_layer=4)
+    try:
+        with pytest.raises(ValueError, match="exceeds model vocab_size"):
+            ConversationSession(lm, standalone_tok, paged)
+    finally:
+        store.close()
+    # ...and placing sibling params.json (vocab_size=512) makes TekkenChatTokenizer itself reject it!
+    (big_tok_dir / "params.json").write_text((out / "params.json").read_text())
+    with pytest.raises(ValueError, match="exceeds model vocab_size"):
+        TekkenChatTokenizer(big_tok_dir / "tekken.json")

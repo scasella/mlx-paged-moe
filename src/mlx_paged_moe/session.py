@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import base64
 import json
 import threading
 import time
@@ -15,51 +16,144 @@ from .paged_experts import PagedMXFP4Experts, aggregate_cache_stats, prefill_lay
 from .sampling import SamplingConfig, sample_next_token
 
 
+def _require_strict_int_val(val: Any, label: str) -> int:
+    if not isinstance(val, int) or isinstance(val, bool):
+        raise ValueError(f"Expected integer for {label}, got {val!r} ({type(val).__name__})")
+    return val
+
+
+def validate_tekken_dict(
+    raw: Any,
+    *,
+    model_vocab_size: int | None = None,
+    source: str = "tekken.json",
+) -> tuple[dict[str, Any], int, int, dict[str, int]]:
+    """Strictly validate a decoded tekken.json dict against optional model vocab_size.
+
+    Shared by both `repack.py` (preflight before `--force`) and `TekkenChatTokenizer` (runtime load).
+    Returns `(config, default_vocab_size, default_num_special_tokens, special_map)`.
+    """
+    if not isinstance(raw, dict):
+        raise ValueError(f"{source}: tekken.json must decode to a JSON object")
+    cfg = raw.get("config")
+    if not isinstance(cfg, dict):
+        raise ValueError(f"{source}: 'config' must be a JSON object")
+
+    if model_vocab_size is not None:
+        model_vocab_size = _require_strict_int_val(model_vocab_size, f"{source}: model_vocab_size")
+        if model_vocab_size <= 0:
+            raise ValueError(f"{source}: model_vocab_size must be > 0, got {model_vocab_size}")
+
+    vocab_size = _require_strict_int_val(cfg.get("default_vocab_size"), f"{source}: config.default_vocab_size")
+    if vocab_size <= 0:
+        raise ValueError(f"{source}: config.default_vocab_size must be > 0, got {vocab_size}")
+    if model_vocab_size is not None and vocab_size > model_vocab_size:
+        raise ValueError(
+            f"{source}: config.default_vocab_size ({vocab_size}) exceeds model vocab_size ({model_vocab_size})"
+        )
+
+    if "num_vocab_tokens" in cfg:
+        num_vocab_tokens = _require_strict_int_val(cfg.get("num_vocab_tokens"), f"{source}: config.num_vocab_tokens")
+        if num_vocab_tokens <= 0:
+            raise ValueError(f"{source}: config.num_vocab_tokens must be > 0, got {num_vocab_tokens}")
+        if model_vocab_size is not None and num_vocab_tokens > model_vocab_size:
+            raise ValueError(
+                f"{source}: config.num_vocab_tokens ({num_vocab_tokens}) exceeds model vocab_size ({model_vocab_size})"
+            )
+
+    n_special = _require_strict_int_val(
+        cfg.get("default_num_special_tokens", 1000), f"{source}: config.default_num_special_tokens"
+    )
+    if n_special < 0 or n_special > vocab_size:
+        raise ValueError(
+            f"{source}: config.default_num_special_tokens ({n_special}) out of range [0, {vocab_size}]"
+        )
+
+    pattern = cfg.get("pattern")
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError(f"{source}: config.pattern must be a non-empty string")
+
+    special_map: dict[str, int] = {}
+    if "special_tokens" in raw:
+        special_tokens = raw["special_tokens"]
+        if not isinstance(special_tokens, list):
+            raise ValueError(f"{source}: 'special_tokens' must be a list, got {type(special_tokens).__name__}")
+        seen_st_ranks: set[int] = set()
+        for idx_st, st in enumerate(special_tokens):
+            if not isinstance(st, dict) or not isinstance(st.get("token_str"), str):
+                raise ValueError(f"{source}: special_tokens[{idx_st}] must be an object with str 'token_str'")
+            rank = _require_strict_int_val(st.get("rank"), f"{source}: special_tokens[{idx_st}].rank")
+            if rank < 0 or rank >= n_special:
+                raise ValueError(
+                    f"{source}: special_tokens[{idx_st}].rank ({rank}) out of range [0, {n_special})"
+                )
+            if model_vocab_size is not None and rank >= model_vocab_size:
+                raise ValueError(
+                    f"{source}: special_tokens[{idx_st}].rank ({rank}) >= model vocab_size ({model_vocab_size})"
+                )
+            if rank in seen_st_ranks:
+                raise ValueError(f"{source}: duplicate special_tokens rank {rank}")
+            seen_st_ranks.add(rank)
+            special_map[st["token_str"]] = rank
+
+    vocab = raw.get("vocab")
+    if not isinstance(vocab, list):
+        raise ValueError(f"{source}: 'vocab' must be a list")
+    vocab_n = vocab_size - n_special
+    if vocab_n > 0 and len(vocab) < vocab_n:
+        raise ValueError(f"{source}: vocab length ({len(vocab)}) < required ({vocab_n})")
+    max_total_rank = (model_vocab_size - n_special) if model_vocab_size is not None else vocab_n
+    seen_v_ranks: set[int] = set()
+    for idx_v, entry in enumerate(vocab):
+        if not isinstance(entry, dict) or not isinstance(entry.get("token_bytes"), str):
+            raise ValueError(f"{source}: vocab[{idx_v}] must be an object with str 'token_bytes'")
+        rank = _require_strict_int_val(entry.get("rank"), f"{source}: vocab[{idx_v}].rank")
+        if idx_v < vocab_n:
+            if rank < 0 or rank >= vocab_n:
+                raise ValueError(
+                    f"{source}: vocab[{idx_v}].rank ({rank}) out of range [0, {vocab_n}) "
+                    f"(token ID {n_special + rank} >= default_vocab_size {vocab_size})"
+                )
+            if rank in seen_v_ranks:
+                raise ValueError(f"{source}: duplicate active vocab rank {rank}")
+            seen_v_ranks.add(rank)
+        elif rank < 0 or rank >= max_total_rank:
+            raise ValueError(
+                f"{source}: vocab[{idx_v}].rank ({rank}) out of range [0, {max_total_rank})"
+            )
+        try:
+            base64.b64decode(entry["token_bytes"], validate=True)
+        except Exception as exc:
+            raise ValueError(f"{source}: vocab[{idx_v}].token_bytes is invalid base64: {exc}") from exc
+
+    return cfg, vocab_size, n_special, special_map
+
+
 class TekkenChatTokenizer:
     """Zero-friction Tekken tokenizer wrapper supporting mistral-common + tiktoken fallback."""
 
-    def __init__(self, tekken_path: Path):
+    def __init__(self, tekken_path: Path, *, model_vocab_size: int | None = None):
+        tekken_path = Path(tekken_path)
         self.eos_id = 2
         self.bos_id = 1
-        self.special_map: dict[str, int] = {}
         raw = json.loads(tekken_path.read_text())
-        if not isinstance(raw, dict):
-            raise ValueError(f"{tekken_path}: tekken.json must decode to a JSON object")
-        cfg = raw.get("config")
-        if not isinstance(cfg, dict):
-            raise ValueError(f"{tekken_path}: 'config' must be a JSON object")
-        raw_vocab_size = cfg.get("default_vocab_size")
-        raw_n_special = cfg.get("default_num_special_tokens", 1000)
-        if (
-            not isinstance(raw_n_special, int)
-            or isinstance(raw_n_special, bool)
-            or raw_n_special < 0
-            or not isinstance(raw_vocab_size, int)
-            or isinstance(raw_vocab_size, bool)
-            or raw_vocab_size <= 0
-            or raw_n_special > raw_vocab_size
-        ):
-            raise ValueError(
-                f"{tekken_path}: invalid default_vocab_size={raw_vocab_size!r} / "
-                f"default_num_special_tokens={raw_n_special!r}"
-            )
-        special_tokens = raw.get("special_tokens", [])
-        if not isinstance(special_tokens, list):
-            raise ValueError(f"{tekken_path}: 'special_tokens' must be a list, got {type(special_tokens).__name__}")
-        for idx_st, st in enumerate(special_tokens):
-            if (
-                not isinstance(st, dict)
-                or not isinstance(st.get("token_str"), str)
-                or not isinstance(st.get("rank"), int)
-                or isinstance(st.get("rank"), bool)
-                or st["rank"] < 0
-                or st["rank"] >= raw_n_special
-            ):
-                raise ValueError(
-                    f"{tekken_path}: special_tokens[{idx_st}] must be an object with str 'token_str' "
-                    f"and int 'rank' in [0, {raw_n_special})"
-                )
-            self.special_map[st["token_str"]] = st["rank"]
+
+        # Auto-discover sibling params.json vocab_size when not supplied explicitly so runtime
+        # tokenizer initialization always enforces embedding-table token ID bounds!
+        if model_vocab_size is None:
+            params_path = tekken_path.parent / "params.json"
+            if params_path.is_file():
+                params_obj = json.loads(params_path.read_text())
+                if isinstance(params_obj, dict) and "vocab_size" in params_obj:
+                    model_vocab_size = _require_strict_int_val(
+                        params_obj["vocab_size"], f"{params_path}: vocab_size"
+                    )
+
+        cfg, vocab_size, n_special, self.special_map = validate_tekken_dict(
+            raw, model_vocab_size=model_vocab_size, source=str(tekken_path)
+        )
+        self.vocab_size = vocab_size
+        self.model_vocab_size = model_vocab_size
         self.think_start_id = self.special_map.get("[THINK]")
         self.think_end_id = self.special_map.get("[/THINK]")
         self.inst_id = self.special_map.get("[INST]")
@@ -67,24 +161,8 @@ class TekkenChatTokenizer:
         self.sys_start_id = self.special_map.get("[SYSTEM_PROMPT]")
         self.sys_end_id = self.special_map.get("[/SYSTEM_PROMPT]")
 
-        vocab = raw.get("vocab")
-        if not isinstance(vocab, list):
-            raise ValueError(f"{tekken_path}: 'vocab' must be a list")
-        vocab_n = raw_vocab_size - raw_n_special
-        if vocab_n > 0 and len(vocab) < vocab_n:
-            raise ValueError(f"{tekken_path}: vocab length {len(vocab)} < expected {vocab_n}")
-        for idx_v, entry in enumerate(vocab[:vocab_n]):
-            if (
-                not isinstance(entry, dict)
-                or not isinstance(entry.get("token_bytes"), str)
-                or not isinstance(entry.get("rank"), int)
-                or isinstance(entry.get("rank"), bool)
-                or entry["rank"] < 0
-                or entry["rank"] >= vocab_n
-            ):
-                raise ValueError(
-                    f"{tekken_path}: invalid vocab[{idx_v}] entry (rank must be in [0, {vocab_n}))"
-                )
+        vocab = raw["vocab"]
+        vocab_n = vocab_size - n_special
 
         try:
             from mistral_common.tokens.tokenizers.tekken import Tekkenizer
@@ -93,25 +171,30 @@ class TekkenChatTokenizer:
             self._mode = "mistral_common"
             self.eos_id = int(self._impl.eos_id)
             self.bos_id = int(self._impl.bos_id)
+            self.n_words = int(getattr(self._impl, "n_words", vocab_size))
         except Exception:
-            import base64
             import tiktoken
 
-            pattern = cfg.get("pattern")
-            if not isinstance(pattern, str) or not pattern:
-                raise ValueError(f"{tekken_path}: config.pattern must be a non-empty string")
-            n_special = raw_n_special
             ranks: dict[bytes, int] = {
                 base64.b64decode(entry["token_bytes"]): entry["rank"] for entry in vocab[:vocab_n]
             }
             self._n_special = n_special
             self._impl = tiktoken.Encoding(
                 name="tekken_fallback",
-                pat_str=pattern,
+                pat_str=cfg["pattern"],
                 mergeable_ranks=ranks,
                 special_tokens={},
             )
             self._mode = "tiktoken"
+            self.n_words = vocab_size
+
+        limit = model_vocab_size if model_vocab_size is not None else vocab_size
+        if self.bos_id < 0 or self.bos_id >= limit:
+            raise ValueError(f"{tekken_path}: tokenizer bos_id ({self.bos_id}) out of range [0, {limit})")
+        if self.eos_id < 0 or self.eos_id >= limit:
+            raise ValueError(f"{tekken_path}: tokenizer eos_id ({self.eos_id}) out of range [0, {limit})")
+        if self.n_words > limit:
+            raise ValueError(f"{tekken_path}: tokenizer n_words ({self.n_words}) exceeds vocab limit ({limit})")
 
     def encode(self, text: str, *, add_bos: bool = False) -> list[int]:
         if not text:
@@ -277,6 +360,31 @@ class ConversationSession:
         self.tok = tok
         self.paged = paged
         self.prefill_chunk_size = max(1, int(prefill_chunk_size))
+        self._model_vocab_size: int | None = None
+        lm_args = getattr(lm, "args", None)
+        raw_mvs = getattr(lm_args, "vocab_size", None)
+        if isinstance(raw_mvs, int) and not isinstance(raw_mvs, bool) and raw_mvs > 0:
+            self._model_vocab_size = raw_mvs
+        else:
+            embed = getattr(getattr(lm, "model", None), "embed_tokens", None)
+            embed_w = getattr(embed, "weight", None)
+            if embed_w is not None and len(getattr(embed_w, "shape", ())) >= 1:
+                self._model_vocab_size = int(embed_w.shape[0])
+        if self._model_vocab_size is not None:
+            for attr in ("vocab_size", "n_words"):
+                tok_vs = getattr(tok, attr, None)
+                if isinstance(tok_vs, int) and not isinstance(tok_vs, bool) and tok_vs > self._model_vocab_size:
+                    raise ValueError(
+                        f"Tokenizer {attr} ({tok_vs}) exceeds model vocab_size ({self._model_vocab_size})"
+                    )
+            for label, tid in (("bos_id", getattr(tok, "bos_id", None)), ("eos_id", getattr(tok, "eos_id", None))):
+                if isinstance(tid, int) and (tid < 0 or tid >= self._model_vocab_size):
+                    raise ValueError(f"Tokenizer {label} ({tid}) out of range [0, {self._model_vocab_size})")
+            for st_name, st_id in (getattr(tok, "special_map", None) or {}).items():
+                if isinstance(st_id, int) and (st_id < 0 or st_id >= self._model_vocab_size):
+                    raise ValueError(
+                        f"Tokenizer special token {st_name!r} ID ({st_id}) out of range [0, {self._model_vocab_size})"
+                    )
         self._lock = threading.Lock()
         self._cache: list[Any] | None = None
         self._cached_token_ids: list[int] = []
@@ -312,6 +420,12 @@ class ConversationSession:
         """Stream generated deltas from exact `prompt_ids`, reusing GDP/KV cache on prefix match."""
         if not prompt_ids:
             raise ValueError("prompt_ids must be non-empty")
+        if self._model_vocab_size is not None:
+            for idx_t, tid in enumerate(prompt_ids):
+                if tid < 0 or tid >= self._model_vocab_size:
+                    raise ValueError(
+                        f"prompt_ids[{idx_t}]={tid} out of range [0, {self._model_vocab_size})"
+                    )
         cfg = sampling or SamplingConfig()
         stop_seqs = [s for s in (stop or ()) if s]
         max_stop_len = max((len(s) for s in stop_seqs), default=0)

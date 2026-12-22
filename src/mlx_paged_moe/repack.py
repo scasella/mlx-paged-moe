@@ -27,11 +27,13 @@ import json
 import os
 import re
 import shutil
+import stat
 import struct
 import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -698,106 +700,14 @@ def _expected_trunk_specs(
 
 
 def _validate_tekken_metadata(tekken_bytes: bytes, tekken_obj: Any, *, model_vocab_size: int | None = None) -> None:
-    """Strictly validate tekken.json schema, rank bounds against model vocab, and TekkenChatTokenizer init."""
-    import base64
+    """Strictly validate tekken.json via shared session validator + TekkenChatTokenizer init."""
+    from .session import TekkenChatTokenizer, validate_tekken_dict
 
-    if not isinstance(tekken_obj, dict):
-        raise ValueError("tekken.json must decode to a JSON object")
-    cfg = tekken_obj.get("config")
-    if not isinstance(cfg, dict):
-        raise ValueError("tekken.json must contain a 'config' JSON object")
-    vocab_size = _require_strict_int(cfg.get("default_vocab_size"), "tekken.config.default_vocab_size")
-    if vocab_size <= 0:
-        raise ValueError(f"tekken.config.default_vocab_size must be > 0, got {vocab_size}")
-    if model_vocab_size is not None and vocab_size > model_vocab_size:
-        raise ValueError(
-            f"tekken.config.default_vocab_size ({vocab_size}) exceeds model vocab_size ({model_vocab_size})"
-        )
-    if "num_vocab_tokens" in cfg:
-        num_vocab_tokens = _require_strict_int(cfg.get("num_vocab_tokens"), "tekken.config.num_vocab_tokens")
-        if num_vocab_tokens <= 0:
-            raise ValueError(f"tekken.config.num_vocab_tokens must be > 0, got {num_vocab_tokens}")
-        if model_vocab_size is not None and num_vocab_tokens > model_vocab_size:
-            raise ValueError(
-                f"tekken.config.num_vocab_tokens ({num_vocab_tokens}) exceeds model vocab_size ({model_vocab_size})"
-            )
-    n_special = _require_strict_int(
-        cfg.get("default_num_special_tokens", 1000), "tekken.config.default_num_special_tokens"
-    )
-    if n_special < 0 or n_special > vocab_size:
-        raise ValueError(
-            f"tekken.config.default_num_special_tokens ({n_special}) out of range [0, {vocab_size}]"
-        )
-    pattern = cfg.get("pattern")
-    if not isinstance(pattern, str) or not pattern:
-        raise ValueError("tekken.config.pattern must be a non-empty string")
-    if "special_tokens" in tekken_obj:
-        special_tokens = tekken_obj["special_tokens"]
-        if not isinstance(special_tokens, list):
-            raise ValueError(
-                f"tekken.json 'special_tokens' must be a list, got {type(special_tokens).__name__}"
-            )
-        seen_st_ranks: set[int] = set()
-        for idx_st, st in enumerate(special_tokens):
-            if not isinstance(st, dict) or not isinstance(st.get("token_str"), str):
-                raise ValueError(f"tekken.json special_tokens[{idx_st}] must be an object with str 'token_str'")
-            rank = _require_strict_int(st.get("rank"), f"tekken.special_tokens[{idx_st}].rank")
-            if rank < 0 or rank >= n_special:
-                raise ValueError(
-                    f"tekken.json special_tokens[{idx_st}].rank ({rank}) out of range [0, {n_special})"
-                )
-            if model_vocab_size is not None and rank >= model_vocab_size:
-                raise ValueError(
-                    f"tekken.json special_tokens[{idx_st}].rank ({rank}) >= model vocab_size ({model_vocab_size})"
-                )
-            if rank in seen_st_ranks:
-                raise ValueError(f"Duplicate special_tokens rank in tekken.json: {rank}")
-            seen_st_ranks.add(rank)
-
-    vocab = tekken_obj.get("vocab")
-    if not isinstance(vocab, list):
-        raise ValueError("tekken.json 'vocab' must be a list")
-    vocab_n = vocab_size - n_special
-    if vocab_n > 0 and len(vocab) < vocab_n:
-        raise ValueError(f"tekken.json vocab length ({len(vocab)}) < required ({vocab_n})")
-    max_total_rank = (model_vocab_size - n_special) if model_vocab_size is not None else vocab_n
-    seen_v_ranks: set[int] = set()
-    for idx_v, entry in enumerate(vocab):
-        if not isinstance(entry, dict) or not isinstance(entry.get("token_bytes"), str):
-            raise ValueError(f"tekken.json vocab[{idx_v}] must be an object with str 'token_bytes'")
-        rank = _require_strict_int(entry.get("rank"), f"tekken.vocab[{idx_v}].rank")
-        if idx_v < vocab_n:
-            if rank < 0 or rank >= vocab_n:
-                raise ValueError(
-                    f"tekken.json vocab[{idx_v}].rank ({rank}) out of range [0, {vocab_n}) "
-                    f"(token ID {n_special + rank} >= default_vocab_size {vocab_size})"
-                )
-            if rank in seen_v_ranks:
-                raise ValueError(f"Duplicate active vocab rank in tekken.json: {rank}")
-            seen_v_ranks.add(rank)
-        elif rank < 0 or rank >= max_total_rank:
-            raise ValueError(
-                f"tekken.json vocab[{idx_v}].rank ({rank}) out of range [0, {max_total_rank})"
-            )
-        if idx_v < vocab_n:
-            try:
-                base64.b64decode(entry["token_bytes"], validate=True)
-            except Exception as exc:
-                raise ValueError(f"tekken.json vocab[{idx_v}].token_bytes is invalid base64: {exc}") from exc
-
-    from .session import TekkenChatTokenizer
-
+    validate_tekken_dict(tekken_obj, model_vocab_size=model_vocab_size, source="tekken.json")
     with tempfile.TemporaryDirectory(prefix="mlx_paged_tok_") as td:
         tmp_tok = Path(td) / "tekken.json"
         tmp_tok.write_bytes(tekken_bytes)
-        tok = TekkenChatTokenizer(tmp_tok)
-        limit = model_vocab_size if model_vocab_size is not None else vocab_size
-        if tok.bos_id < 0 or tok.bos_id >= limit:
-            raise ValueError(f"Tokenizer bos_id ({tok.bos_id}) out of range [0, {limit})")
-        if tok.eos_id < 0 or tok.eos_id >= limit:
-            raise ValueError(f"Tokenizer eos_id ({tok.eos_id}) out of range [0, {limit})")
-        if tok._mode == "mistral_common" and getattr(tok._impl, "n_words", 0) > limit:
-            raise ValueError(f"Tokenizer n_words ({tok._impl.n_words}) exceeds vocab limit ({limit})")
+        TekkenChatTokenizer(tmp_tok, model_vocab_size=model_vocab_size)
 
 
 def _validate_shard_relpath(raw_k: str, raw_sh: Any, *, src_dir: Path | None = None) -> str:
@@ -809,7 +719,7 @@ def _validate_shard_relpath(raw_k: str, raw_sh: Any, *, src_dir: Path | None = N
         )
     if (
         raw_sh != raw_sh.strip()
-        or any(ord(c) < 32 or ord(c) == 127 for c in raw_sh)
+        or any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") for c in raw_sh)
         or "\\" in raw_sh
         or raw_sh.startswith("/")
         or raw_sh.endswith("/")
@@ -823,8 +733,12 @@ def _validate_shard_relpath(raw_k: str, raw_sh: Any, *, src_dir: Path | None = N
         raise ValueError(f"Unsafe shard path for tensor {raw_k!r} in index weight_map: {raw_sh!r}")
     if src_dir is not None:
         cand = Path(src_dir) / sh_path_obj
-        if cand.exists() and not cand.is_file():
-            raise ValueError(f"Shard path for tensor {raw_k!r} is not a regular file: {raw_sh!r}")
+        if cand.is_symlink() and not cand.exists():
+            raise FileNotFoundError(f"Shard path for tensor {raw_k!r} is a dangling symlink: {raw_sh!r}")
+        if cand.exists():
+            st_mode = os.stat(cand).st_mode
+            if not stat.S_ISREG(st_mode):
+                raise ValueError(f"Shard path for tensor {raw_k!r} is not a regular file: {raw_sh!r}")
     return raw_sh
 
 
@@ -1257,8 +1171,22 @@ def repack_mistral5_mxfp4(
         trunk_quant=trunk_quant,
     )
 
-    # Now that ALL metadata, tokenizer structure, and complete index coverage are validated,
-    # invalidate any prior completed pack if force=True.
+    # Before destroying an existing live completed pack under --force, confirm every required local shard
+    # exists on disk and is a regular file (prevents data loss on missing shards / dangling symlinks / FIFOs).
+    if src_dir is not None and had_completed_manifest and force:
+        for sh_name in sorted_shards:
+            sh_cand = Path(src_dir) / sh_name
+            try:
+                sh_st = os.stat(sh_cand)
+            except FileNotFoundError as exc:
+                raise FileNotFoundError(
+                    f"Required local shard missing before --force overwrite: {sh_cand}"
+                ) from exc
+            if not stat.S_ISREG(sh_st.st_mode):
+                raise ValueError(f"Required local shard is not a regular file: {sh_cand}")
+
+    # Now that ALL metadata, tokenizer structure, complete index coverage, and required local shards
+    # are validated, invalidate any prior completed pack if force=True.
     slabs_dir.mkdir(parents=True, exist_ok=True)
     if had_completed_manifest and force:
         manifest_path.unlink(missing_ok=True)
@@ -1359,12 +1287,52 @@ def repack_mistral5_mxfp4(
             if not prefix_intact or not isinstance(rec, dict) or not part_path.exists():
                 prefix_intact = False
                 continue
-            spans = rec.get("slab_spans") or []
-            touched_bids = {int(sp[0]) for sp in spans}
             try:
-                required_rec_keys = ("input_pending_file", "input_pending_sha256", "pending_file", "pending_sha256")
+                required_rec_keys = (
+                    "input_pending_file",
+                    "input_pending_sha256",
+                    "pending_file",
+                    "pending_sha256",
+                    "slab_spans",
+                    "expert_fields",
+                )
                 if any(rk not in rec for rk in required_rec_keys):
-                    raise ValueError("shard resume record missing required pending-chain fields")
+                    raise ValueError("shard resume record missing required integrity fields")
+
+                # Strictly validate slab_spans structure & cardinality inside try so malformed state recovers cleanly!
+                raw_spans = rec["slab_spans"]
+                if not isinstance(raw_spans, list):
+                    raise ValueError("recorded slab_spans must be a list")
+                spans: list[list[int]] = []
+                span_set: set[tuple[int, int, int]] = set()
+                for idx_sp, sp in enumerate(raw_spans):
+                    if not isinstance(sp, list) or len(sp) != 3:
+                        raise ValueError(f"malformed slab_spans[{idx_sp}] entry")
+                    sp_b = _require_strict_int(sp[0], f"slab_spans[{idx_sp}][0]")
+                    sp_o = _require_strict_int(sp[1], f"slab_spans[{idx_sp}][1]")
+                    sp_n = _require_strict_int(sp[2], f"slab_spans[{idx_sp}][2]")
+                    spans.append([sp_b, sp_o, sp_n])
+                    span_set.add((sp_b, sp_o, sp_n))
+                if len(spans) != len(expected_spans_by_shard[sh_name]) or span_set != expected_spans_by_shard[sh_name]:
+                    raise ValueError("recorded slab_spans do not match expected shard expert layout")
+                touched_bids = {sp[0] for sp in span_set}
+
+                # Strictly validate expert_fields structure & cardinality (rejects duplicates / malformed rows)!
+                raw_exp_fields = rec["expert_fields"]
+                if not isinstance(raw_exp_fields, list):
+                    raise ValueError("recorded expert_fields must be a list")
+                rec_exp_fields: set[tuple[int, int, str]] = set()
+                for idx_ef, ef in enumerate(raw_exp_fields):
+                    if not isinstance(ef, list) or len(ef) != 3 or not isinstance(ef[2], str):
+                        raise ValueError(f"malformed expert_fields[{idx_ef}] entry")
+                    ef_b = _require_strict_int(ef[0], f"expert_fields[{idx_ef}][0]")
+                    ef_e = _require_strict_int(ef[1], f"expert_fields[{idx_ef}][1]")
+                    rec_exp_fields.add((ef_b, ef_e, ef[2]))
+                if (
+                    len(raw_exp_fields) != len(expected_experts_by_shard[sh_name])
+                    or rec_exp_fields != expected_experts_by_shard[sh_name]
+                ):
+                    raise ValueError("recorded expert_fields do not match expected shard expert coverage")
 
                 # Verify incoming cross-shard pending snapshot chain matches previous verified shard!
                 if (
@@ -1389,12 +1357,6 @@ def repack_mistral5_mxfp4(
 
                 if any(not slab_size_valid.get(b, False) for b in touched_bids):
                     raise ValueError("slab size invalid before resume")
-                span_set = {(int(sp[0]), int(sp[1]), int(sp[2])) for sp in spans}
-                if len(spans) != len(expected_spans_by_shard[sh_name]) or span_set != expected_spans_by_shard[sh_name]:
-                    raise ValueError("recorded slab_spans do not match expected shard expert layout")
-                rec_exp_fields = {(int(b), int(e), str(fn)) for b, e, fn in (rec.get("expert_fields") or [])}
-                if rec_exp_fields != expected_experts_by_shard[sh_name]:
-                    raise ValueError("recorded expert_fields do not match expected shard expert coverage")
                 if _sha256_file(part_path) != rec.get("part_sha256"):
                     raise ValueError("trunk part checksum mismatch")
                 part_loaded_keys = set(mx.load(str(part_path)).keys()) - {"_empty"}
