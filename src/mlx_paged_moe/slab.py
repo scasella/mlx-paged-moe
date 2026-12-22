@@ -509,16 +509,28 @@ class SlabStore:
         self.manifest = SlabManifest.load(self.root / "manifest.json")
         self.layout = self.manifest.layout
         self._readers: dict[int, LayerSlabReader] = {}
+        seen_inodes: dict[tuple[int, int], int] = {}
         try:
             for bid_str, fname in self.manifest.layers.items():
                 bid = int(bid_str)
-                self._readers[bid] = LayerSlabReader(
+                rdr = LayerSlabReader(
                     self.root / fname,
                     self.layout,
                     self.manifest.num_experts,
                     nocache=nocache,
                     use_mmap=use_mmap,
                 )
+                st = os.fstat(rdr.fd)
+                file_id = (int(st.st_dev), int(st.st_ino))
+                if file_id in seen_inodes:
+                    prev_bid = seen_inodes[file_id]
+                    rdr.close()
+                    raise ValueError(
+                        f"Physical slab aliasing detected: layer {bid} ({fname}) shares underlying file "
+                        f"inode with layer {prev_bid}"
+                    )
+                seen_inodes[file_id] = bid
+                self._readers[bid] = rdr
         except Exception:
             for rdr in self._readers.values():
                 rdr.close()

@@ -399,6 +399,35 @@ def test_stop_strings_earliest_match_and_server_hardening(tmp_path: Path, monkey
         assert r_cancel.status_code == 503
         monkeypatch.setattr(sess, "stream_from_token_ids", orig_stream)
 
+        # Executor shutdown race -> MUST return HTTP 503 (non-stream) and SSE error code 503 (stream), never 500!
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _shutting_down_submit(self, *args, **kwargs):
+            raise RuntimeError("cannot schedule new futures after shutdown")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(ThreadPoolExecutor, "submit", _shutting_down_submit)
+            r_race = requests.post(
+                f"{base}/v1/completions",
+                json={"prompt": "hi", "max_tokens": 2, "stream": False},
+                timeout=10,
+            )
+            assert r_race.status_code == 503
+
+            r_race_sse = requests.post(
+                f"{base}/v1/completions",
+                json={"prompt": "hi", "max_tokens": 2, "stream": True},
+                stream=True,
+                timeout=10,
+            )
+            assert r_race_sse.status_code == 200
+            race_events = [
+                json.loads(ln[6:])
+                for ln in r_race_sse.iter_lines(decode_unicode=True)
+                if ln and ln.startswith("data: ") and ln[6:] != "[DONE]"
+            ]
+            assert any((ev.get("error") or {}).get("code") == 503 for ev in race_events)
+
         # Streaming /v1/completions final chunk MUST use "text": "" (never "delta")
         r_sse = requests.post(
             f"{base}/v1/completions",

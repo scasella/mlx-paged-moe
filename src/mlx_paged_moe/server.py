@@ -19,6 +19,10 @@ from .sampling import SamplingConfig
 from .session import ConversationSession, StreamDelta
 
 
+class _ServerShuttingDownError(RuntimeError):
+    """Raised when an inference submission races with server shutdown."""
+
+
 def _make_handler(
     session: ConversationSession,
     paged: list[PagedMXFP4Experts],
@@ -69,7 +73,12 @@ def _make_handler(
             finally:
                 q.put(None)
 
-        fut = gpu_pool.submit(_worker)
+        try:
+            fut = gpu_pool.submit(_worker)
+        except RuntimeError as exc:
+            if shutdown_event.is_set() or "shutdown" in str(exc).lower():
+                raise _ServerShuttingDownError("Server is shutting down") from exc
+            raise
         try:
             while True:
                 item = q.get()
@@ -376,6 +385,10 @@ def _make_handler(
                     )
             except (BrokenPipeError, ConnectionResetError):
                 cancel_event.set()
+            except _ServerShuttingDownError as exc:
+                cancel_event.set()
+                if not stream:
+                    self._send_error_json(503, str(exc), "server_error")
             except Exception as exc:
                 cancel_event.set()
                 if not stream:
@@ -491,6 +504,13 @@ def _make_handler(
                 self._write_sse("[DONE]")
             except (BrokenPipeError, ConnectionResetError):
                 cancel_event.set()
+            except _ServerShuttingDownError as exc:
+                cancel_event.set()
+                try:
+                    self._write_sse({"error": {"message": str(exc), "type": "server_error", "code": 503}})
+                    self._write_sse("[DONE]")
+                except OSError:
+                    pass
             except Exception as exc:
                 cancel_event.set()
                 try:

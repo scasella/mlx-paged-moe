@@ -67,13 +67,20 @@ _SAFETENSORS_DTYPE_BYTES: dict[str, int] = {
 }
 
 
+def _require_strict_int(val: Any, label: str) -> int:
+    if not isinstance(val, int) or isinstance(val, bool):
+        raise ValueError(f"Expected integer for {label}, got {val!r} ({type(val).__name__})")
+    return val
+
+
 def _validate_safetensors_tensor_meta(
     key: str, meta: dict[str, Any], *, data_start: int, file_size: int | None
 ) -> tuple[int, int]:
     offsets = meta.get("data_offsets")
     if not isinstance(offsets, list) or len(offsets) != 2:
         raise ValueError(f"Invalid data_offsets for {key}: {offsets!r}")
-    s, e = int(offsets[0]), int(offsets[1])
+    s = _require_strict_int(offsets[0], f"{key}.data_offsets[0]")
+    e = _require_strict_int(offsets[1], f"{key}.data_offsets[1]")
     if s < 0 or e < s:
         raise ValueError(f"Invalid tensor byte range for {key}: {s}..{e}")
     dtype = str(meta.get("dtype", ""))
@@ -81,8 +88,8 @@ def _validate_safetensors_tensor_meta(
     if dtype not in _SAFETENSORS_DTYPE_BYTES or not isinstance(shape, list):
         raise ValueError(f"Invalid dtype/shape metadata for {key}: dtype={dtype!r}, shape={shape!r}")
     n_elem = 1
-    for dim in shape:
-        d = int(dim)
+    for idx_d, dim in enumerate(shape):
+        d = _require_strict_int(dim, f"{key}.shape[{idx_d}]")
         if d < 0:
             raise ValueError(f"Negative dimension in shape for {key}: {shape!r}")
         n_elem *= d
@@ -620,15 +627,15 @@ def _quantize_trunk_tensor_mlx(
     }
 
 
-def _expected_trunk_shapes(
+def _expected_trunk_specs(
     params: dict[str, Any],
     *,
     trunk_bits: int,
     embed_bits: int,
     lm_head_bits: int,
     group_size: int,
-) -> dict[str, tuple[int, ...]]:
-    """Derive exact expected trunk safetensors keys and shapes with zero weight materialization."""
+) -> dict[str, tuple[tuple[int, ...], tuple[mx.Dtype, ...]]]:
+    """Derive exact expected trunk safetensors keys, shapes, and allowed dtypes with zero weight materialization."""
     from mlx.utils import tree_flatten
     from mlx_vlm.models.mistral5.config import ModelConfig, from_consolidated
     from mlx_vlm.models.mistral5.language import LanguageModel
@@ -641,7 +648,8 @@ def _expected_trunk_shapes(
         if ffn is not None and hasattr(ffn, "experts"):
             ffn.experts = nn.Module()
 
-    expected: dict[str, tuple[int, ...]] = {}
+    float_dtypes = (mx.bfloat16, mx.float16, mx.float32)
+    expected: dict[str, tuple[tuple[int, ...], tuple[mx.Dtype, ...]]] = {}
     for k, arr in tree_flatten(lm.parameters()):
         shape = tuple(int(d) for d in arr.shape)
         bits = _trunk_quant_bits(
@@ -653,14 +661,15 @@ def _expected_trunk_shapes(
             group_size=group_size,
         )
         if bits <= 0:
-            expected[k] = shape
+            allowed = float_dtypes if arr.dtype in float_dtypes else (arr.dtype,)
+            expected[k] = (shape, allowed)
         else:
             prefix = k[: -len(".weight")]
             packed_cols = (shape[-1] * bits) // 32
             groups = shape[-1] // group_size
-            expected[f"{prefix}.weight"] = (shape[0], packed_cols)
-            expected[f"{prefix}.scales"] = (shape[0], groups)
-            expected[f"{prefix}.biases"] = (shape[0], groups)
+            expected[f"{prefix}.weight"] = ((shape[0], packed_cols), (mx.uint32,))
+            expected[f"{prefix}.scales"] = ((shape[0], groups), float_dtypes)
+            expected[f"{prefix}.biases"] = ((shape[0], groups), float_dtypes)
     return expected
 
 
@@ -854,7 +863,14 @@ def repack_mistral5_mxfp4(
             fetched_meta[fn] = src_f.read_bytes()
 
     params = json.loads(fetched_meta["params.json"].decode("utf-8"))
+    if not isinstance(params, dict):
+        raise ValueError("params.json must decode to a JSON object")
+    tekken_obj = json.loads(fetched_meta["tekken.json"].decode("utf-8"))
+    if not isinstance(tekken_obj, dict):
+        raise ValueError("tekken.json must decode to a JSON object")
     index = json.loads(fetched_meta["consolidated.safetensors.index.json"].decode("utf-8"))
+    if not isinstance(index, dict) or not isinstance(index.get("weight_map"), dict) or not index["weight_map"]:
+        raise ValueError("consolidated.safetensors.index.json must contain a non-empty weight_map object")
     weight_map: dict[str, str] = index["weight_map"]
 
     moe = params["moe"]
@@ -873,6 +889,17 @@ def repack_mistral5_mxfp4(
         "embed_bits": embed_bits,
         "lm_head_bits": lm_head_bits,
     }
+
+    # Validate complete layer geometry & model config BEFORE deleting any existing live pack under --force!
+    blocks = _parse_hybrid_blocks(params["hybrid_layer_pattern"])
+    expected_trunk_specs = _expected_trunk_specs(
+        params,
+        trunk_bits=trunk_bits,
+        embed_bits=embed_bits,
+        lm_head_bits=lm_head_bits,
+        group_size=group_size,
+    )
+
     source_id = hf_repo or base_url or str(Path(src_dir).resolve())  # type: ignore[arg-type]
     pack_fingerprint = _build_pack_fingerprint(
         source_id=source_id,
@@ -884,7 +911,7 @@ def repack_mistral5_mxfp4(
         trunk_quant=trunk_quant,
     )
 
-    # Now that fresh metadata is verified, invalidate prior completed pack if force=True
+    # Now that ALL three metadata files and model geometry are validated, invalidate prior completed pack if force=True
     slabs_dir.mkdir(parents=True, exist_ok=True)
     if had_completed_manifest and force:
         manifest_path.unlink(missing_ok=True)
@@ -918,7 +945,6 @@ def repack_mistral5_mxfp4(
             os.fsync(fh.fileno())
         tmp_m.replace(dst)
 
-    blocks = _parse_hybrid_blocks(params["hybrid_layer_pattern"])
     slot_to_block: dict[int, str] = {}
     raw_moe_slot_to_bid: dict[int, int] = {}
     moe_block_indices: list[int] = []
@@ -1023,6 +1049,19 @@ def repack_mistral5_mxfp4(
                 flush=True,
             )
             prefix_intact = False
+
+    # Prune ANY invalidated downstream shard records & stale artifacts so repeated resume NEVER resurrects stale shards!
+    if set(shards_state.keys()) != verified_completed:
+        shards_state = {k: v for k, v in shards_state.items() if k in verified_completed}
+        for sh_idx, sh_name in enumerate(sorted_shards):
+            if sh_name not in verified_completed:
+                (trunk_parts_dir / f"part_{sh_idx:03d}.safetensors").unlink(missing_ok=True)
+                (trunk_parts_dir / f"pending_{sh_idx:03d}.safetensors").unlink(missing_ok=True)
+        if state_path.exists():
+            _atomic_write_text(
+                state_path,
+                json.dumps({"version": 3, "fingerprint": pack_fingerprint, "shards": shards_state}, indent=2),
+            )
 
     if last_verified_rec is not None and last_verified_rec.get("pending_file") is not None:
         loaded_pend = mx.load(str(trunk_parts_dir / str(last_verified_rec["pending_file"])))
@@ -1354,24 +1393,22 @@ def repack_mistral5_mxfp4(
                 if k != "_empty":
                     merged_trunk[k] = v
 
-        expected_trunk = _expected_trunk_shapes(
-            params,
-            trunk_bits=trunk_bits,
-            embed_bits=embed_bits,
-            lm_head_bits=lm_head_bits,
-            group_size=group_size,
-        )
-        missing_trunk = sorted(set(expected_trunk.keys()) - set(merged_trunk.keys()))
-        extra_trunk = sorted(set(merged_trunk.keys()) - set(expected_trunk.keys()))
+        missing_trunk = sorted(set(expected_trunk_specs.keys()) - set(merged_trunk.keys()))
+        extra_trunk = sorted(set(merged_trunk.keys()) - set(expected_trunk_specs.keys()))
         if missing_trunk or extra_trunk:
             raise ValueError(
                 f"Incomplete or mismatched trunk weights: missing={len(missing_trunk)} ({missing_trunk[:5]}), "
                 f"extra={len(extra_trunk)} ({extra_trunk[:5]})"
             )
-        for k, exp_shape in expected_trunk.items():
-            got_shape = tuple(int(d) for d in merged_trunk[k].shape)
+        for k, (exp_shape, allowed_dtypes) in expected_trunk_specs.items():
+            got_arr = merged_trunk[k]
+            got_shape = tuple(int(d) for d in got_arr.shape)
             if got_shape != exp_shape:
                 raise ValueError(f"Trunk tensor shape mismatch for {k}: got {got_shape}, expected {exp_shape}")
+            if got_arr.dtype not in allowed_dtypes:
+                raise ValueError(
+                    f"Trunk tensor dtype mismatch for {k}: got {got_arr.dtype}, expected one of {allowed_dtypes}"
+                )
 
         # Durable fsync of all slabs before publishing trunk.safetensors & manifest.json
         for bid, fd in slab_fds.items():

@@ -210,3 +210,125 @@ def test_http_range_rejects_disappearing_etag_impossible_total_and_oob_offsets()
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_repeated_resume_prunes_stale_downstream_shard_state(
+    source_ckpt: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """P0 regression: rebuilding shard 1 then interrupting before shard 2 MUST NOT resurrect stale shard 2 state."""
+    out, ref = tmp_path / "resume", tmp_path / "clean"
+    first, second = sorted(source_ckpt.glob("*.safetensors"))
+    idx_p = source_ckpt / "consolidated.safetensors.index.json"
+    d = json.loads(idx_p.read_text())
+    qkey = "output.qscale_weight"
+    d["weight_map"][qkey] = first.name
+    idx_p.write_text(json.dumps(d))
+    _replace_tensor(first, qkey, mx.full((512, 8), 0.25, dtype=mx.float32))
+
+    # Run 1: pack both shards cleanly up to manifest fsync failure -> both shards recorded in _repack_state.json
+    orig_fsync = rp._fsync_file_path
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            rp,
+            "_fsync_file_path",
+            lambda p: (_ for _ in ()).throw(OSError("stop before manifest")) if p.name.startswith("manifest.") else orig_fsync(p),
+        )
+        with pytest.raises(OSError, match="stop before manifest"):
+            rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=out)
+
+    # Now mutate shard 1's output.qscale_weight in place (different scale!) and pack clean reference
+    _replace_tensor(first, qkey, mx.full((512, 8), 0.75, dtype=mx.float32))
+    rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=ref)
+
+    # Run 2: resume detects shard 1 changed, rebuilds shard 1, then fails BEFORE shard 2 commits!
+    orig_write = rp._atomic_write_text
+
+    def _fail_on_second_shard(path: Path, text: str) -> None:
+        if path.name == "_repack_state.json" and len(json.loads(text)["shards"]) == 2:
+            raise OSError("interrupt during second shard rebuild")
+        return orig_write(path, text)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(rp, "_atomic_write_text", _fail_on_second_shard)
+        with pytest.raises(OSError, match="interrupt during second shard rebuild"):
+            rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=out)
+
+    # Run 3: second resume MUST rebuild shard 2 with the NEW scale (0.75), NOT reuse stale shard 2 (0.25)!
+    rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=out)
+    clean = mx.load(str(ref / "trunk.safetensors"))
+    resumed = mx.load(str(out / "trunk.safetensors"))
+    for k, x in clean.items():
+        if k.startswith("lm_head."):
+            assert mx.array_equal(x, resumed[k]), f"Repeated resume published stale lm_head tensor {k}"
+
+
+def test_force_validates_all_metadata_before_destroying_previous_pack(source_ckpt: Path, tmp_path: Path):
+    """P0 regression: --force with invalid hybrid_layer_pattern or malformed tekken.json MUST preserve previous pack."""
+    out = tmp_path / "out"
+    rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=out)
+    orig_manifest = (out / "slabs" / "manifest.json").read_bytes()
+    orig_trunk = (out / "trunk.safetensors").read_bytes()
+
+    # 1. Invalid hybrid_layer_pattern -> must fail BEFORE touching out/manifest.json or trunk.safetensors
+    bad_params_src = tmp_path / "bad_params"
+    _build_synthetic_mistral5_checkpoint(bad_params_src, seed=11)
+    p_obj = json.loads((bad_params_src / "params.json").read_text())
+    p_obj["hybrid_layer_pattern"] = "INVALID_PATTERN_XYZ"
+    (bad_params_src / "params.json").write_text(json.dumps(p_obj))
+    with pytest.raises(ValueError):
+        rp.repack_mistral5_mxfp4(src_dir=bad_params_src, out_dir=out, force=True)
+    assert (out / "slabs" / "manifest.json").read_bytes() == orig_manifest
+    assert (out / "trunk.safetensors").read_bytes() == orig_trunk
+
+    # 2. Malformed tekken.json -> must fail BEFORE touching out/manifest.json or trunk.safetensors
+    bad_tok_src = tmp_path / "bad_tok"
+    _build_synthetic_mistral5_checkpoint(bad_tok_src, seed=12)
+    (bad_tok_src / "tekken.json").write_text("{not valid json")
+    with pytest.raises(json.JSONDecodeError):
+        rp.repack_mistral5_mxfp4(src_dir=bad_tok_src, out_dir=out, force=True)
+    assert (out / "slabs" / "manifest.json").read_bytes() == orig_manifest
+    assert (out / "trunk.safetensors").read_bytes() == orig_trunk
+
+
+def test_prepublication_rejects_int32_trunk_norm_dtype(source_ckpt: Path, tmp_path: Path):
+    """Prepublication trunk validation MUST reject unsupported int32 norm tensors before publishing."""
+    first, second = sorted(source_ckpt.glob("*.safetensors"))
+    for sh in (first, second):
+        d = mx.load(str(sh))
+        if "norm.weight" in d:
+            _replace_tensor(sh, "norm.weight", d["norm.weight"].astype(mx.int32))
+            break
+    out = tmp_path / "out_bad_dtype"
+    with pytest.raises(ValueError, match="Trunk tensor dtype mismatch"):
+        rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=out)
+    assert not (out / "slabs" / "manifest.json").exists()
+
+
+def test_hardlinked_slabs_rejected_at_load(source_ckpt: Path, tmp_path: Path):
+    """P1 regression: two canonical slab filenames hard-linked to the same inode MUST be rejected."""
+    import os
+
+    out = tmp_path / "out_hardlink"
+    rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=out)
+    slab_paths = sorted((out / "slabs").glob("layer_*.slab"))
+    assert len(slab_paths) >= 2
+    slab_paths[1].unlink()
+    os.link(slab_paths[0], slab_paths[1])
+    with pytest.raises(ValueError, match="Physical slab aliasing"):
+        load_paged_mistral5(out, slots_per_layer=4)
+
+
+def test_noninteger_safetensors_offsets_and_shape_rejected():
+    """P1 regression: fractional float or bool offsets/dimensions MUST be rejected, never truncated with int()."""
+    with pytest.raises(ValueError, match="Expected integer"):
+        rp._validate_safetensors_tensor_meta(
+            "t", {"dtype": "U8", "shape": [4], "data_offsets": [0.5, 4.5]}, data_start=16, file_size=64
+        )
+    with pytest.raises(ValueError, match="Expected integer"):
+        rp._validate_safetensors_tensor_meta(
+            "t", {"dtype": "U8", "shape": [4.5], "data_offsets": [0, 4]}, data_start=16, file_size=64
+        )
+    with pytest.raises(ValueError, match="Expected integer"):
+        rp._validate_safetensors_tensor_meta(
+            "t", {"dtype": "U8", "shape": [True], "data_offsets": [0, 1]}, data_start=16, file_size=64
+        )
