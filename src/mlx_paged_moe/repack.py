@@ -697,8 +697,10 @@ def _expected_trunk_specs(
     return expected
 
 
-def _validate_tekken_metadata(tekken_bytes: bytes, tekken_obj: Any) -> None:
-    """Strictly validate tekken.json schema and verify TekkenChatTokenizer initializes cleanly."""
+def _validate_tekken_metadata(tekken_bytes: bytes, tekken_obj: Any, *, model_vocab_size: int | None = None) -> None:
+    """Strictly validate tekken.json schema, rank bounds against model vocab, and TekkenChatTokenizer init."""
+    import base64
+
     if not isinstance(tekken_obj, dict):
         raise ValueError("tekken.json must decode to a JSON object")
     cfg = tekken_obj.get("config")
@@ -707,14 +709,25 @@ def _validate_tekken_metadata(tekken_bytes: bytes, tekken_obj: Any) -> None:
     vocab_size = _require_strict_int(cfg.get("default_vocab_size"), "tekken.config.default_vocab_size")
     if vocab_size <= 0:
         raise ValueError(f"tekken.config.default_vocab_size must be > 0, got {vocab_size}")
-    if "default_num_special_tokens" in cfg:
-        n_special = _require_strict_int(
-            cfg.get("default_num_special_tokens"), "tekken.config.default_num_special_tokens"
+    if model_vocab_size is not None and vocab_size > model_vocab_size:
+        raise ValueError(
+            f"tekken.config.default_vocab_size ({vocab_size}) exceeds model vocab_size ({model_vocab_size})"
         )
-        if n_special < 0 or n_special > vocab_size:
+    if "num_vocab_tokens" in cfg:
+        num_vocab_tokens = _require_strict_int(cfg.get("num_vocab_tokens"), "tekken.config.num_vocab_tokens")
+        if num_vocab_tokens <= 0:
+            raise ValueError(f"tekken.config.num_vocab_tokens must be > 0, got {num_vocab_tokens}")
+        if model_vocab_size is not None and num_vocab_tokens > model_vocab_size:
             raise ValueError(
-                f"tekken.config.default_num_special_tokens ({n_special}) out of range [0, {vocab_size}]"
+                f"tekken.config.num_vocab_tokens ({num_vocab_tokens}) exceeds model vocab_size ({model_vocab_size})"
             )
+    n_special = _require_strict_int(
+        cfg.get("default_num_special_tokens", 1000), "tekken.config.default_num_special_tokens"
+    )
+    if n_special < 0 or n_special > vocab_size:
+        raise ValueError(
+            f"tekken.config.default_num_special_tokens ({n_special}) out of range [0, {vocab_size}]"
+        )
     pattern = cfg.get("pattern")
     if not isinstance(pattern, str) or not pattern:
         raise ValueError("tekken.config.pattern must be a non-empty string")
@@ -724,21 +737,95 @@ def _validate_tekken_metadata(tekken_bytes: bytes, tekken_obj: Any) -> None:
             raise ValueError(
                 f"tekken.json 'special_tokens' must be a list, got {type(special_tokens).__name__}"
             )
+        seen_st_ranks: set[int] = set()
         for idx_st, st in enumerate(special_tokens):
             if not isinstance(st, dict) or not isinstance(st.get("token_str"), str):
                 raise ValueError(f"tekken.json special_tokens[{idx_st}] must be an object with str 'token_str'")
             rank = _require_strict_int(st.get("rank"), f"tekken.special_tokens[{idx_st}].rank")
-            if rank < 0:
-                raise ValueError(f"tekken.json special_tokens[{idx_st}].rank must be >= 0, got {rank}")
-    if not isinstance(tekken_obj.get("vocab"), list):
+            if rank < 0 or rank >= n_special:
+                raise ValueError(
+                    f"tekken.json special_tokens[{idx_st}].rank ({rank}) out of range [0, {n_special})"
+                )
+            if model_vocab_size is not None and rank >= model_vocab_size:
+                raise ValueError(
+                    f"tekken.json special_tokens[{idx_st}].rank ({rank}) >= model vocab_size ({model_vocab_size})"
+                )
+            if rank in seen_st_ranks:
+                raise ValueError(f"Duplicate special_tokens rank in tekken.json: {rank}")
+            seen_st_ranks.add(rank)
+
+    vocab = tekken_obj.get("vocab")
+    if not isinstance(vocab, list):
         raise ValueError("tekken.json 'vocab' must be a list")
+    vocab_n = vocab_size - n_special
+    if vocab_n > 0 and len(vocab) < vocab_n:
+        raise ValueError(f"tekken.json vocab length ({len(vocab)}) < required ({vocab_n})")
+    max_total_rank = (model_vocab_size - n_special) if model_vocab_size is not None else vocab_n
+    seen_v_ranks: set[int] = set()
+    for idx_v, entry in enumerate(vocab):
+        if not isinstance(entry, dict) or not isinstance(entry.get("token_bytes"), str):
+            raise ValueError(f"tekken.json vocab[{idx_v}] must be an object with str 'token_bytes'")
+        rank = _require_strict_int(entry.get("rank"), f"tekken.vocab[{idx_v}].rank")
+        if idx_v < vocab_n:
+            if rank < 0 or rank >= vocab_n:
+                raise ValueError(
+                    f"tekken.json vocab[{idx_v}].rank ({rank}) out of range [0, {vocab_n}) "
+                    f"(token ID {n_special + rank} >= default_vocab_size {vocab_size})"
+                )
+            if rank in seen_v_ranks:
+                raise ValueError(f"Duplicate active vocab rank in tekken.json: {rank}")
+            seen_v_ranks.add(rank)
+        elif rank < 0 or rank >= max_total_rank:
+            raise ValueError(
+                f"tekken.json vocab[{idx_v}].rank ({rank}) out of range [0, {max_total_rank})"
+            )
+        if idx_v < vocab_n:
+            try:
+                base64.b64decode(entry["token_bytes"], validate=True)
+            except Exception as exc:
+                raise ValueError(f"tekken.json vocab[{idx_v}].token_bytes is invalid base64: {exc}") from exc
 
     from .session import TekkenChatTokenizer
 
     with tempfile.TemporaryDirectory(prefix="mlx_paged_tok_") as td:
         tmp_tok = Path(td) / "tekken.json"
         tmp_tok.write_bytes(tekken_bytes)
-        TekkenChatTokenizer(tmp_tok)
+        tok = TekkenChatTokenizer(tmp_tok)
+        limit = model_vocab_size if model_vocab_size is not None else vocab_size
+        if tok.bos_id < 0 or tok.bos_id >= limit:
+            raise ValueError(f"Tokenizer bos_id ({tok.bos_id}) out of range [0, {limit})")
+        if tok.eos_id < 0 or tok.eos_id >= limit:
+            raise ValueError(f"Tokenizer eos_id ({tok.eos_id}) out of range [0, {limit})")
+        if tok._mode == "mistral_common" and getattr(tok._impl, "n_words", 0) > limit:
+            raise ValueError(f"Tokenizer n_words ({tok._impl.n_words}) exceeds vocab limit ({limit})")
+
+
+def _validate_shard_relpath(raw_k: str, raw_sh: Any, *, src_dir: Path | None = None) -> str:
+    """Validate that an index weight_map shard entry is a safe relative file path."""
+    if not isinstance(raw_sh, str) or not raw_sh:
+        raise ValueError(
+            f"Invalid shard reference for tensor {raw_k!r} in index weight_map: "
+            f"expected non-empty string, got {type(raw_sh).__name__}"
+        )
+    if (
+        raw_sh != raw_sh.strip()
+        or any(ord(c) < 32 or ord(c) == 127 for c in raw_sh)
+        or "\\" in raw_sh
+        or raw_sh.startswith("/")
+        or raw_sh.endswith("/")
+    ):
+        raise ValueError(f"Unsafe shard path for tensor {raw_k!r} in index weight_map: {raw_sh!r}")
+    raw_parts = raw_sh.split("/")
+    if any(p in ("", ".", "..") for p in raw_parts):
+        raise ValueError(f"Unsafe shard path for tensor {raw_k!r} in index weight_map: {raw_sh!r}")
+    sh_path_obj = Path(raw_sh)
+    if sh_path_obj.is_absolute() or not sh_path_obj.parts:
+        raise ValueError(f"Unsafe shard path for tensor {raw_k!r} in index weight_map: {raw_sh!r}")
+    if src_dir is not None:
+        cand = Path(src_dir) / sh_path_obj
+        if cand.exists() and not cand.is_file():
+            raise ValueError(f"Shard path for tensor {raw_k!r} is not a regular file: {raw_sh!r}")
+    return raw_sh
 
 
 def _map_non_expert_key(raw_key: str, slot_to_block: dict[int, str]) -> str | None:
@@ -932,13 +1019,16 @@ def repack_mistral5_mxfp4(
                 raise FileNotFoundError(f"Required metadata file missing in {src_dir}: {fn}")
             fetched_meta[fn] = src_f.read_bytes()
 
-    # 2. Validate ALL metadata (params, tekken tokenizer, index entries & complete coverage)
+    # 2. Validate ALL metadata (params, tekken tokenizer, index entries & exact shard key-flow simulation)
     #    BEFORE deleting or modifying any existing live pack on disk under --force!
     params = json.loads(fetched_meta["params.json"].decode("utf-8"))
     if not isinstance(params, dict):
         raise ValueError("params.json must decode to a JSON object")
+    model_vocab_size = _require_strict_int(params.get("vocab_size"), "params.vocab_size")
+    if model_vocab_size <= 0:
+        raise ValueError(f"params.vocab_size must be > 0, got {model_vocab_size}")
     tekken_obj = json.loads(fetched_meta["tekken.json"].decode("utf-8"))
-    _validate_tekken_metadata(fetched_meta["tekken.json"], tekken_obj)
+    _validate_tekken_metadata(fetched_meta["tekken.json"], tekken_obj, model_vocab_size=model_vocab_size)
 
     index = json.loads(fetched_meta["consolidated.safetensors.index.json"].decode("utf-8"))
     if not isinstance(index, dict) or not isinstance(index.get("weight_map"), dict) or not index["weight_map"]:
@@ -948,15 +1038,7 @@ def repack_mistral5_mxfp4(
     for raw_k, raw_sh in raw_weight_map.items():
         if not isinstance(raw_k, str) or not raw_k:
             raise ValueError(f"Invalid tensor key in index weight_map: {raw_k!r}")
-        if not isinstance(raw_sh, str) or not raw_sh:
-            raise ValueError(
-                f"Invalid shard reference for tensor {raw_k!r} in index weight_map: "
-                f"expected non-empty string, got {type(raw_sh).__name__}"
-            )
-        sh_path_obj = Path(raw_sh)
-        if sh_path_obj.is_absolute() or ".." in sh_path_obj.parts or "\\" in raw_sh:
-            raise ValueError(f"Unsafe shard path for tensor {raw_k!r} in index weight_map: {raw_sh!r}")
-        weight_map[raw_k] = raw_sh
+        weight_map[raw_k] = _validate_shard_relpath(raw_k, raw_sh, src_dir=src_dir)
 
     moe = params.get("moe")
     if not isinstance(moe, dict):
@@ -1013,12 +1095,16 @@ def repack_mistral5_mxfp4(
 
     # Group relevant text-only keys by shard & verify complete index coverage BEFORE --force invalidation!
     shard_to_keys: dict[str, list[str]] = {}
+    expected_experts_by_shard: dict[str, set[tuple[int, int, str]]] = {}
+    expected_spans_by_shard: dict[str, set[tuple[int, int, int]]] = {}
     indexed_expert_fields: set[tuple[int, int, str]] = set()
     indexed_non_expert_keys: set[str] = set()
     for k, sh in weight_map.items():
         if k.startswith(_SKIP_PREFIXES):
             continue
         shard_to_keys.setdefault(sh, []).append(k)
+        expected_experts_by_shard.setdefault(sh, set())
+        expected_spans_by_shard.setdefault(sh, set())
         m = _EXPERT_RE.match(k)
         if m is not None:
             raw_slot = int(m.group(1))
@@ -1030,7 +1116,12 @@ def repack_mistral5_mxfp4(
             if exp_id < 0 or exp_id >= num_experts:
                 raise ValueError(f"Index contains out-of-range expert_id {exp_id} for key {k}")
             field, _ = expert_src_specs[(proj, kind)]
-            indexed_expert_fields.add((raw_moe_slot_to_bid[raw_slot], exp_id, field.name))
+            bid = raw_moe_slot_to_bid[raw_slot]
+            exp_tuple = (bid, exp_id, field.name)
+            span_tuple = (bid, exp_id * layout.record_stride_bytes + field.offset, field.nbytes)
+            indexed_expert_fields.add(exp_tuple)
+            expected_experts_by_shard[sh].add(exp_tuple)
+            expected_spans_by_shard[sh].add(span_tuple)
         else:
             indexed_non_expert_keys.add(k)
 
@@ -1058,27 +1149,97 @@ def repack_mistral5_mxfp4(
         )
 
     gdp_hold: set[str] = set()
-    indexed_base_trunk_keys: set[str] = set()
     for raw_i, (_bid, blk_pref) in gdp_block_raw_slots.items():
         src_p = f"layers.{raw_i}.attention."
         qkv_keys = [f"{src_p}w{p}.weight" for p in "qkv"]
         conv_keys = [f"{src_p}{p}_conv1d.weight" for p in "qkv"]
         gdp_hold.update(qkv_keys)
         gdp_hold.update(conv_keys)
-        if all(k in indexed_non_expert_keys for k in qkv_keys):
-            indexed_base_trunk_keys.add(f"{blk_pref}attention.qkv.weight")
-        if all(k in indexed_non_expert_keys for k in conv_keys):
-            indexed_base_trunk_keys.add(f"{blk_pref}attention.conv.weight")
+        qkv_present = [k for k in qkv_keys if k in indexed_non_expert_keys]
+        if qkv_present and len(qkv_present) != 3:
+            missing_qkv = [k for k in qkv_keys if k not in indexed_non_expert_keys]
+            raise ValueError(f"Incomplete GDP QKV split projections in index for layer {raw_i}: missing {missing_qkv}")
+        if qkv_present and f"{src_p}qkv.weight" in indexed_non_expert_keys:
+            raise ValueError(f"Conflicting fused and split GDP QKV keys in index for layer {raw_i}")
+        conv_present = [k for k in conv_keys if k in indexed_non_expert_keys]
+        if conv_present and len(conv_present) != 3:
+            missing_conv = [k for k in conv_keys if k not in indexed_non_expert_keys]
+            raise ValueError(f"Incomplete GDP conv1d split projections in index for layer {raw_i}: missing {missing_conv}")
+        if conv_present and f"{src_p}conv.weight" in indexed_non_expert_keys:
+            raise ValueError(f"Conflicting fused and split GDP conv1d keys in index for layer {raw_i}")
 
-    for raw_k in indexed_non_expert_keys:
-        if raw_k.endswith(".qscale_weight") or raw_k in gdp_hold:
-            continue
-        mapped = _map_non_expert_key(raw_k, slot_to_block)
-        if mapped is not None:
-            indexed_base_trunk_keys.add(mapped)
+    # Deterministically simulate exact per-shard dense emission & cross-shard pending carry-over BEFORE --force!
+    # This simultaneously proves zero unresolved/duplicate/incomplete keys upfront AND computes the exact
+    # expected pending snapshot keys for every shard boundary (closing tampered-state resume bypasses).
+    sorted_shards = sorted(shard_to_keys)
+    sim_weights_needing_qscale: set[str] = {
+        k[: -len("qscale_weight")] + "weight"
+        for k in indexed_non_expert_keys
+        if k.endswith(".qscale_weight")
+    }
+    sim_pending: set[str] = set()
+    sim_emitted_base_keys: set[str] = set()
+    expected_pending_by_shard: dict[str, frozenset[str]] = {}
+    expected_part_keys_by_shard: dict[str, frozenset[str]] = {}
 
-    missing_indexed_trunk = sorted(expected_base_trunk_keys - indexed_base_trunk_keys)
-    extra_indexed_trunk = sorted(indexed_base_trunk_keys - expected_base_trunk_keys)
+    def _expand_quant_keys(base_k: str) -> set[str]:
+        if base_k.endswith(".weight"):
+            pref = base_k[: -len(".weight")]
+            if f"{pref}.scales" in expected_trunk_specs:
+                return {base_k, f"{pref}.scales", f"{pref}.biases"}
+        return {base_k}
+
+    for sh_name in sorted_shards:
+        sh_part_keys: set[str] = set()
+        for k in shard_to_keys[sh_name]:
+            if _EXPERT_RE.match(k) is None:
+                sim_pending.add(k)
+        for qk in [k for k in list(sim_pending) if k.endswith(".qscale_weight")]:
+            wk = qk[: -len("qscale_weight")] + "weight"
+            if wk in sim_pending:
+                sim_pending.remove(qk)
+                sim_weights_needing_qscale.discard(wk)
+        for raw_i, (_bid, blk_pref) in gdp_block_raw_slots.items():
+            src_p = f"layers.{raw_i}.attention."
+            qkv_keys = [f"{src_p}w{p}.weight" for p in "qkv"]
+            if all(k in sim_pending and k not in sim_weights_needing_qscale for k in qkv_keys):
+                for k in qkv_keys:
+                    sim_pending.remove(k)
+                target = f"{blk_pref}attention.qkv.weight"
+                if target in sim_emitted_base_keys:
+                    raise ValueError(f"Duplicate trunk target in index: {target}")
+                sim_emitted_base_keys.add(target)
+                sh_part_keys.update(_expand_quant_keys(target))
+            conv_keys = [f"{src_p}{p}_conv1d.weight" for p in "qkv"]
+            if all(k in sim_pending and k not in sim_weights_needing_qscale for k in conv_keys):
+                for k in conv_keys:
+                    sim_pending.remove(k)
+                target = f"{blk_pref}attention.conv.weight"
+                if target in sim_emitted_base_keys:
+                    raise ValueError(f"Duplicate trunk target in index: {target}")
+                sim_emitted_base_keys.add(target)
+                sh_part_keys.update(_expand_quant_keys(target))
+        for raw_k in list(sim_pending):
+            if raw_k.endswith(".qscale_weight") or raw_k in sim_weights_needing_qscale or raw_k in gdp_hold:
+                continue
+            sim_pending.remove(raw_k)
+            mapped = _map_non_expert_key(raw_k, slot_to_block)
+            if mapped is None:
+                raise ValueError(f"Unrecognized non-expert key in index: {raw_k!r}")
+            if mapped in sim_emitted_base_keys:
+                raise ValueError(f"Duplicate trunk target {mapped!r} mapped from {raw_k!r}")
+            sim_emitted_base_keys.add(mapped)
+            sh_part_keys.update(_expand_quant_keys(mapped))
+        expected_pending_by_shard[sh_name] = frozenset(sim_pending)
+        expected_part_keys_by_shard[sh_name] = frozenset(sh_part_keys)
+
+    if sim_pending:
+        raise ValueError(
+            f"Unresolved cross-shard or incomplete GDP dense keys in index: {sorted(sim_pending)[:5]}"
+        )
+
+    missing_indexed_trunk = sorted(expected_base_trunk_keys - sim_emitted_base_keys)
+    extra_indexed_trunk = sorted(sim_emitted_base_keys - expected_base_trunk_keys)
     if missing_indexed_trunk or extra_indexed_trunk:
         raise ValueError(
             f"Incomplete or mismatched trunk weights in index: missing={len(missing_indexed_trunk)} "
@@ -1191,7 +1352,6 @@ def repack_mistral5_mxfp4(
         last_verified_rec: dict[str, Any] | None = None
         expected_in_pend_file: str | None = None
         expected_in_pend_sha: str | None = None
-        sorted_shards = sorted(shard_to_keys)
         prefix_intact = True
         for sh_idx, sh_name in enumerate(sorted_shards):
             rec = shards_state.get(sh_name)
@@ -1202,10 +1362,14 @@ def repack_mistral5_mxfp4(
             spans = rec.get("slab_spans") or []
             touched_bids = {int(sp[0]) for sp in spans}
             try:
+                required_rec_keys = ("input_pending_file", "input_pending_sha256", "pending_file", "pending_sha256")
+                if any(rk not in rec for rk in required_rec_keys):
+                    raise ValueError("shard resume record missing required pending-chain fields")
+
                 # Verify incoming cross-shard pending snapshot chain matches previous verified shard!
                 if (
-                    rec.get("input_pending_file") != expected_in_pend_file
-                    or rec.get("input_pending_sha256") != expected_in_pend_sha
+                    rec["input_pending_file"] != expected_in_pend_file
+                    or rec["input_pending_sha256"] != expected_in_pend_sha
                 ):
                     raise ValueError("incoming cross-shard pending chain mismatch")
 
@@ -1225,22 +1389,44 @@ def repack_mistral5_mxfp4(
 
                 if any(not slab_size_valid.get(b, False) for b in touched_bids):
                     raise ValueError("slab size invalid before resume")
+                span_set = {(int(sp[0]), int(sp[1]), int(sp[2])) for sp in spans}
+                if len(spans) != len(expected_spans_by_shard[sh_name]) or span_set != expected_spans_by_shard[sh_name]:
+                    raise ValueError("recorded slab_spans do not match expected shard expert layout")
+                rec_exp_fields = {(int(b), int(e), str(fn)) for b, e, fn in (rec.get("expert_fields") or [])}
+                if rec_exp_fields != expected_experts_by_shard[sh_name]:
+                    raise ValueError("recorded expert_fields do not match expected shard expert coverage")
                 if _sha256_file(part_path) != rec.get("part_sha256"):
                     raise ValueError("trunk part checksum mismatch")
+                part_loaded_keys = set(mx.load(str(part_path)).keys()) - {"_empty"}
+                if part_loaded_keys != expected_part_keys_by_shard[sh_name]:
+                    raise ValueError("trunk part key set does not match expected shard emissions")
                 if _hash_slab_spans(slab_fds, spans) != rec.get("slab_sha256"):
                     raise ValueError("slab byte checksum mismatch")
-                pend_name = rec.get("pending_file")
-                pend_sha = rec.get("pending_sha256")
-                if pend_name is None:
-                    if pend_sha is not None:
-                        raise ValueError("unexpected pending_sha256 without pending_file")
-                else:
+
+                # Verify outgoing pending snapshot matches deterministic index-derived pending keys!
+                expected_pend_keys = expected_pending_by_shard[sh_name]
+                pend_name = rec["pending_file"]
+                pend_sha = rec["pending_sha256"]
+                if expected_pend_keys:
                     expected_pend_name = f"pending_{sh_idx:03d}.safetensors"
                     if pend_name != expected_pend_name:
-                        raise ValueError(f"unexpected pending_file {pend_name!r} != {expected_pend_name!r}")
+                        raise ValueError(
+                            f"missing or unexpected outgoing pending_file {pend_name!r} != {expected_pend_name!r}"
+                        )
+                    if not isinstance(pend_sha, str) or not pend_sha:
+                        raise ValueError("missing outgoing pending_sha256 for required cross-shard snapshot")
                     pend_p = trunk_parts_dir / pend_name
                     if not pend_p.exists() or _sha256_file(pend_p) != pend_sha:
                         raise ValueError("pending cross-shard snapshot missing or checksum mismatch")
+                    pend_loaded_keys = set(mx.load(str(pend_p)).keys()) - {"_empty"}
+                    if pend_loaded_keys != expected_pend_keys:
+                        raise ValueError(
+                            f"pending cross-shard snapshot keys mismatch: got {sorted(pend_loaded_keys)[:5]}, "
+                            f"expected {sorted(expected_pend_keys)[:5]}"
+                        )
+                else:
+                    if pend_name is not None or pend_sha is not None:
+                        raise ValueError("unexpected outgoing pending snapshot when no cross-shard keys are pending")
                 verified_completed.add(sh_name)
                 last_verified_rec = rec
                 expected_in_pend_file = pend_name

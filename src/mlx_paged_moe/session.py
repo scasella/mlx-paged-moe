@@ -25,6 +25,24 @@ class TekkenChatTokenizer:
         raw = json.loads(tekken_path.read_text())
         if not isinstance(raw, dict):
             raise ValueError(f"{tekken_path}: tekken.json must decode to a JSON object")
+        cfg = raw.get("config")
+        if not isinstance(cfg, dict):
+            raise ValueError(f"{tekken_path}: 'config' must be a JSON object")
+        raw_vocab_size = cfg.get("default_vocab_size")
+        raw_n_special = cfg.get("default_num_special_tokens", 1000)
+        if (
+            not isinstance(raw_n_special, int)
+            or isinstance(raw_n_special, bool)
+            or raw_n_special < 0
+            or not isinstance(raw_vocab_size, int)
+            or isinstance(raw_vocab_size, bool)
+            or raw_vocab_size <= 0
+            or raw_n_special > raw_vocab_size
+        ):
+            raise ValueError(
+                f"{tekken_path}: invalid default_vocab_size={raw_vocab_size!r} / "
+                f"default_num_special_tokens={raw_n_special!r}"
+            )
         special_tokens = raw.get("special_tokens", [])
         if not isinstance(special_tokens, list):
             raise ValueError(f"{tekken_path}: 'special_tokens' must be a list, got {type(special_tokens).__name__}")
@@ -35,9 +53,11 @@ class TekkenChatTokenizer:
                 or not isinstance(st.get("rank"), int)
                 or isinstance(st.get("rank"), bool)
                 or st["rank"] < 0
+                or st["rank"] >= raw_n_special
             ):
                 raise ValueError(
-                    f"{tekken_path}: special_tokens[{idx_st}] must be an object with str 'token_str' and non-negative int 'rank'"
+                    f"{tekken_path}: special_tokens[{idx_st}] must be an object with str 'token_str' "
+                    f"and int 'rank' in [0, {raw_n_special})"
                 )
             self.special_map[st["token_str"]] = st["rank"]
         self.think_start_id = self.special_map.get("[THINK]")
@@ -46,6 +66,25 @@ class TekkenChatTokenizer:
         self.einst_id = self.special_map.get("[/INST]")
         self.sys_start_id = self.special_map.get("[SYSTEM_PROMPT]")
         self.sys_end_id = self.special_map.get("[/SYSTEM_PROMPT]")
+
+        vocab = raw.get("vocab")
+        if not isinstance(vocab, list):
+            raise ValueError(f"{tekken_path}: 'vocab' must be a list")
+        vocab_n = raw_vocab_size - raw_n_special
+        if vocab_n > 0 and len(vocab) < vocab_n:
+            raise ValueError(f"{tekken_path}: vocab length {len(vocab)} < expected {vocab_n}")
+        for idx_v, entry in enumerate(vocab[:vocab_n]):
+            if (
+                not isinstance(entry, dict)
+                or not isinstance(entry.get("token_bytes"), str)
+                or not isinstance(entry.get("rank"), int)
+                or isinstance(entry.get("rank"), bool)
+                or entry["rank"] < 0
+                or entry["rank"] >= vocab_n
+            ):
+                raise ValueError(
+                    f"{tekken_path}: invalid vocab[{idx_v}] entry (rank must be in [0, {vocab_n}))"
+                )
 
         try:
             from mistral_common.tokens.tokenizers.tekken import Tekkenizer
@@ -58,45 +97,13 @@ class TekkenChatTokenizer:
             import base64
             import tiktoken
 
-            cfg = raw.get("config")
-            if not isinstance(cfg, dict):
-                raise ValueError(f"{tekken_path}: 'config' must be a JSON object")
             pattern = cfg.get("pattern")
             if not isinstance(pattern, str) or not pattern:
                 raise ValueError(f"{tekken_path}: config.pattern must be a non-empty string")
-            raw_n_special = cfg.get("default_num_special_tokens", 1000)
-            raw_vocab_size = cfg.get("default_vocab_size")
-            if (
-                not isinstance(raw_n_special, int)
-                or isinstance(raw_n_special, bool)
-                or raw_n_special < 0
-                or not isinstance(raw_vocab_size, int)
-                or isinstance(raw_vocab_size, bool)
-                or raw_vocab_size <= 0
-                or raw_n_special > raw_vocab_size
-            ):
-                raise ValueError(
-                    f"{tekken_path}: invalid default_vocab_size={raw_vocab_size!r} / "
-                    f"default_num_special_tokens={raw_n_special!r}"
-                )
-            vocab = raw.get("vocab")
-            if not isinstance(vocab, list):
-                raise ValueError(f"{tekken_path}: 'vocab' must be a list")
             n_special = raw_n_special
-            vocab_n = raw_vocab_size - n_special
-            if vocab_n > 0 and len(vocab) < vocab_n:
-                raise ValueError(f"{tekken_path}: vocab length {len(vocab)} < expected {vocab_n}")
-            ranks: dict[bytes, int] = {}
-            for idx_v, entry in enumerate(vocab[:vocab_n]):
-                if (
-                    not isinstance(entry, dict)
-                    or not isinstance(entry.get("token_bytes"), str)
-                    or not isinstance(entry.get("rank"), int)
-                    or isinstance(entry.get("rank"), bool)
-                    or entry["rank"] < 0
-                ):
-                    raise ValueError(f"{tekken_path}: invalid vocab[{idx_v}] entry")
-                ranks[base64.b64decode(entry["token_bytes"])] = entry["rank"]
+            ranks: dict[bytes, int] = {
+                base64.b64decode(entry["token_bytes"]): entry["rank"] for entry in vocab[:vocab_n]
+            }
             self._n_special = n_special
             self._impl = tiktoken.Encoding(
                 name="tekken_fallback",

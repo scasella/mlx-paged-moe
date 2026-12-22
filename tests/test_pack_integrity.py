@@ -523,3 +523,103 @@ def test_failed_pruning_state_write_does_not_leak_slab_fds(
 
     assert len(ever_opened_slab_fds) >= 2, "Expected at least 2 slab fds to be opened before failure"
     assert opened_slab_fds == set(), f"Leaked open slab file descriptors: {opened_slab_fds}"
+
+
+def test_v4_resume_rejects_deleted_or_nulled_outgoing_pending_fields(
+    source_ckpt: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """P0 regression: deleting or nulling shard 1 outgoing pending_file/pending_sha256 MUST rebuild shard 1 & match clean."""
+    import shutil
+
+    out, ref = tmp_path / "base_resume", tmp_path / "clean"
+    first, second = sorted(source_ckpt.glob("*.safetensors"))
+    idx_p = source_ckpt / "consolidated.safetensors.index.json"
+    d = json.loads(idx_p.read_text())
+    qkey = "output.qscale_weight"
+    d["weight_map"][qkey] = first.name
+    idx_p.write_text(json.dumps(d))
+    _replace_tensor(first, qkey, mx.full((512, 8), 0.25, dtype=mx.float32))
+    rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=ref)
+
+    orig_fsync = rp._fsync_file_path
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            rp,
+            "_fsync_file_path",
+            lambda p: (_ for _ in ()).throw(OSError("halt")) if p.name.startswith("manifest.") else orig_fsync(p),
+        )
+        with pytest.raises(OSError, match="halt"):
+            rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=out)
+
+    clean = mx.load(str(ref / "trunk.safetensors"))
+    for case in ("missing_keys", "explicit_nulls"):
+        dest = tmp_path / case
+        shutil.copytree(out, dest)
+        st_p = dest / "slabs" / "_repack_state.json"
+        st = json.loads(st_p.read_text())
+        if case == "missing_keys":
+            del st["shards"][first.name]["pending_file"]
+            del st["shards"][first.name]["pending_sha256"]
+        else:
+            st["shards"][first.name]["pending_file"] = None
+            st["shards"][first.name]["pending_sha256"] = None
+        st_p.write_text(json.dumps(st))
+
+        rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=dest)
+        res = mx.load(str(dest / "trunk.safetensors"))
+        for k, x in clean.items():
+            assert mx.array_equal(x, res[k]), f"{case}: mismatch for {k}"
+        assert _slab_bytes(dest) == _slab_bytes(ref)
+
+
+def test_force_rejects_dot_nul_shard_paths_mixed_gdp_and_oob_tokenizer_ranks(
+    source_ckpt: Path, tmp_path: Path
+):
+    """P0 regression: '.', embedded NUL shard paths, fused+incomplete GDP QKV, and OOB tokenizer ranks MUST fail BEFORE --force deletes live pack."""
+    out = tmp_path / "out"
+    rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=out)
+    orig_manifest = (out / "slabs" / "manifest.json").read_bytes()
+    orig_trunk = (out / "trunk.safetensors").read_bytes()
+
+    # 1. '.' and embedded NUL shard paths
+    for label, bad_sh in (("dot", "."), ("nul", "consolidated-00001\x00.safetensors")):
+        bad_src = tmp_path / f"bad_sh_{label}"
+        _build_synthetic_mistral5_checkpoint(bad_src, seed=31)
+        idx_p = bad_src / "consolidated.safetensors.index.json"
+        idx_d = json.loads(idx_p.read_text())
+        idx_d["weight_map"]["norm.weight"] = bad_sh
+        idx_p.write_text(json.dumps(idx_d))
+        with pytest.raises(ValueError, match="Unsafe shard path"):
+            rp.repack_mistral5_mxfp4(src_dir=bad_src, out_dir=out, force=True)
+        assert (out / "slabs" / "manifest.json").read_bytes() == orig_manifest
+        assert (out / "trunk.safetensors").read_bytes() == orig_trunk
+
+    # 2. Fused layers.0.attention.qkv.weight alongside incomplete split wq/wk (missing wv)
+    bad_gdp = tmp_path / "bad_gdp"
+    _build_synthetic_mistral5_checkpoint(bad_gdp, seed=32)
+    idx_p = bad_gdp / "consolidated.safetensors.index.json"
+    idx_d = json.loads(idx_p.read_text())
+    sh1_name = idx_d["weight_map"]["layers.0.attention.wq.weight"]
+    del idx_d["weight_map"]["layers.0.attention.wv.weight"]
+    idx_d["weight_map"]["layers.0.attention.qkv.weight"] = sh1_name
+    idx_p.write_text(json.dumps(idx_d))
+    with pytest.raises(ValueError, match="Incomplete GDP QKV"):
+        rp.repack_mistral5_mxfp4(src_dir=bad_gdp, out_dir=out, force=True)
+    assert (out / "slabs" / "manifest.json").read_bytes() == orig_manifest
+    assert (out / "trunk.safetensors").read_bytes() == orig_trunk
+
+    # 3. Out-of-range special_tokens rank (512 >= 256/512) and vocab rank (512 -> ID 768 >= 512)
+    for label, mutate_fn in (
+        ("special_oob", lambda t: t["special_tokens"].append({"rank": 512, "token_str": "<bad>", "is_control": True})),
+        ("vocab_oob", lambda t: t["vocab"][0].__setitem__("rank", 512)),
+    ):
+        bad_tok = tmp_path / f"bad_tok_{label}"
+        _build_synthetic_mistral5_checkpoint(bad_tok, seed=33)
+        tok_p = bad_tok / "tekken.json"
+        tok_d = json.loads(tok_p.read_text())
+        mutate_fn(tok_d)
+        tok_p.write_text(json.dumps(tok_d))
+        with pytest.raises(ValueError, match="out of range"):
+            rp.repack_mistral5_mxfp4(src_dir=bad_tok, out_dir=out, force=True)
+        assert (out / "slabs" / "manifest.json").read_bytes() == orig_manifest
+        assert (out / "trunk.safetensors").read_bytes() == orig_trunk
