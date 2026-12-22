@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mlx-paged-moe"
+version = "0.1.0"
+description = "Zero-loss dynamic-SLRU NVMe-paged MXFP4 MoE runtime with shortcut router-ahead prefetch for Apple Silicon MLX"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+dependencies = [
+    "mlx>=0.30.0",
+    "mlx-vlm @ git+https://github.com/Blaizzy/mlx-vlm.git@3786ac2fe3112c4e424bcfde8126ab1b061a898f",
+    "safetensors>=0.4.5",
+    "huggingface_hub>=0.26.0",
+    "mistral-common>=1.5.0",
+    "tiktoken>=0.8.0",
+    "numpy>=1.26.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+bench = ["requests>=2.31.0"]
+
+[project.scripts]
+mlx-paged-moe = "mlx_paged_moe.cli:main"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mlx_paged_moe"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

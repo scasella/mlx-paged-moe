@@ -1,0 +1,25 @@
+# Python / packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# macOS
+.DS_Store
+
+# Model weights, slabs, and temporary benchmark downloads
+models/
+tmp_*/
+*.slab
+*.safetensors
+*.gguf
+*.bin
+
+# Verbose local server logs
+results/*.log

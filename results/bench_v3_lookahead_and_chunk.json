@@ -1,0 +1,311 @@
+{
+  "lookahead_nocache_ab": {
+    "lookahead_off": {
+      "prompt_tokens": 26,
+      "gen_tokens": 64,
+      "prefill_s": 3.424,
+      "prefill_tok_s": 7.59,
+      "decode_s": 10.485,
+      "decode_tok_s": 6.1,
+      "peak_metal_gib": 6.802,
+      "active_metal_gib": 5.649,
+      "cache_stats": {
+        "hits": 7263,
+        "protected_hits": 6282,
+        "probation_hits": 981,
+        "misses": 13632,
+        "ubc_hits": 0,
+        "nvme_reads": 10545,
+        "l2_ubc_hit_rate": 0.0,
+        "prefill_nocache_reads": 0,
+        "bypass_reads": 1755,
+        "evictions": 12185,
+        "hit_rate": 0.3476,
+        "prefetch_submitted": 13130,
+        "prefetch_used": 13130,
+        "lookahead_submitted": 0,
+        "lookahead_hits": 0,
+        "io_wait_ms": 8090.02,
+        "wrap_ms": 0.0,
+        "layers": 28,
+        "cached_experts": 448,
+        "capacity_total": 448,
+        "cache_gib": 1.395,
+        "miss_gib_total": 42.434
+      },
+      "text_hash": -4796623899742259076
+    },
+    "lookahead_on": {
+      "prompt_tokens": 26,
+      "gen_tokens": 64,
+      "prefill_s": 3.002,
+      "prefill_tok_s": 8.66,
+      "decode_s": 9.687,
+      "decode_tok_s": 6.61,
+      "peak_metal_gib": 6.802,
+      "active_metal_gib": 5.649,
+      "cache_stats": {
+        "hits": 7263,
+        "protected_hits": 6282,
+        "probation_hits": 981,
+        "misses": 13632,
+        "ubc_hits": 0,
+        "nvme_reads": 10545,
+        "l2_ubc_hit_rate": 0.0,
+        "prefill_nocache_reads": 0,
+        "bypass_reads": 1755,
+        "evictions": 12185,
+        "hit_rate": 0.3476,
+        "prefetch_submitted": 7562,
+        "prefetch_used": 13130,
+        "lookahead_submitted": 7225,
+        "lookahead_hits": 5568,
+        "io_wait_ms": 5952.53,
+        "wrap_ms": 0.0,
+        "layers": 28,
+        "cached_experts": 448,
+        "capacity_total": 448,
+        "cache_gib": 1.395,
+        "miss_gib_total": 42.434
+      },
+      "text_hash": -4796623899742259076
+    }
+  },
+  "chunk_and_governor": {
+    "4k_chunk2048": {
+      "prompt_tokens": 4060,
+      "attn_chunk_size": 2048,
+      "needle_correct": true,
+      "prefill_s": 20.09,
+      "prefill_tok_s": 202.1,
+      "prefill_nocache_reads": 11971,
+      "prefill_peak_metal_gib": 12.13,
+      "gen_tokens": 128,
+      "decode_tok_s": 7.61,
+      "decode_l1_hit": 0.4755,
+      "decode_l2_ubc_hit": 0.4492,
+      "decode_la_hits": 10017,
+      "decode_la_sub": 12989,
+      "decode_io_wait_ms": 5403.92,
+      "active_metal_gib": 6.73,
+      "governor": {
+        "base_slots": 45,
+        "current_slots": 28,
+        "throttle_events": 2,
+        "recover_events": 6,
+        "last_pressure": {
+          "available": true,
+          "pressure_level": 1,
+          "compressor_gib": 3.243,
+          "wired_gib": 10.117,
+          "free_gib": 0.142,
+          "file_ubc_gib": 8.73
+        }
+      },
+      "pressure_mid": {
+        "available": true,
+        "pressure_level": 2,
+        "compressor_gib": 8.431,
+        "wired_gib": 6.275,
+        "free_gib": 2.34,
+        "file_ubc_gib": 3.225
+      },
+      "pressure_post": {
+        "available": true,
+        "pressure_level": 1,
+        "compressor_gib": 3.332,
+        "wired_gib": 10.187,
+        "free_gib": 0.123,
+        "file_ubc_gib": 8.708
+      }
+    },
+    "4k_chunk1024": {
+      "prompt_tokens": 4060,
+      "attn_chunk_size": 1024,
+      "needle_correct": true,
+      "prefill_s": 20.19,
+      "prefill_tok_s": 201.1,
+      "prefill_nocache_reads": 11969,
+      "prefill_peak_metal_gib": 10.22,
+      "gen_tokens": 128,
+      "decode_tok_s": 7.36,
+      "decode_l1_hit": 0.422,
+      "decode_l2_ubc_hit": 0.422,
+      "decode_la_hits": 11115,
+      "decode_la_sub": 14310,
+      "decode_io_wait_ms": 6557.76,
+      "active_metal_gib": 5.86,
+      "governor": {
+        "base_slots": 45,
+        "current_slots": 18,
+        "throttle_events": 3,
+        "recover_events": 7,
+        "last_pressure": {
+          "available": true,
+          "pressure_level": 1,
+          "compressor_gib": 4.112,
+          "wired_gib": 10.956,
+          "free_gib": 0.136,
+          "file_ubc_gib": 6.942
+        }
+      },
+      "pressure_mid": {
+        "available": true,
+        "pressure_level": 2,
+        "compressor_gib": 7.462,
+        "wired_gib": 6.13,
+        "free_gib": 2.604,
+        "file_ubc_gib": 2.586
+      },
+      "pressure_post": {
+        "available": true,
+        "pressure_level": 1,
+        "compressor_gib": 4.501,
+        "wired_gib": 9.834,
+        "free_gib": 0.162,
+        "file_ubc_gib": 6.328
+      }
+    },
+    "4k_chunk512": {
+      "prompt_tokens": 4060,
+      "attn_chunk_size": 512,
+      "needle_correct": true,
+      "prefill_s": 18.96,
+      "prefill_tok_s": 214.2,
+      "prefill_nocache_reads": 12249,
+      "prefill_peak_metal_gib": 8.07,
+      "gen_tokens": 128,
+      "decode_tok_s": 8.12,
+      "decode_l1_hit": 0.4138,
+      "decode_l2_ubc_hit": 0.5076,
+      "decode_la_hits": 11274,
+      "decode_la_sub": 14462,
+      "decode_io_wait_ms": 5346.6,
+      "active_metal_gib": 5.69,
+      "governor": {
+        "base_slots": 45,
+        "current_slots": 16,
+        "throttle_events": 4,
+        "recover_events": 7,
+        "last_pressure": {
+          "available": true,
+          "pressure_level": 1,
+          "compressor_gib": 5.317,
+          "wired_gib": 8.904,
+          "free_gib": 0.12,
+          "file_ubc_gib": 8.003
+        }
+      },
+      "pressure_mid": {
+        "available": true,
+        "pressure_level": 1,
+        "compressor_gib": 7.429,
+        "wired_gib": 5.454,
+        "free_gib": 1.241,
+        "file_ubc_gib": 4.789
+      },
+      "pressure_post": {
+        "available": true,
+        "pressure_level": 1,
+        "compressor_gib": 5.331,
+        "wired_gib": 8.868,
+        "free_gib": 0.118,
+        "file_ubc_gib": 8.021
+      }
+    },
+    "16k_chunk1024": {
+      "prompt_tokens": 16348,
+      "attn_chunk_size": 1024,
+      "needle_correct": true,
+      "prefill_s": 54.4,
+      "prefill_tok_s": 300.5,
+      "prefill_nocache_reads": 13166,
+      "prefill_peak_metal_gib": 9.8,
+      "gen_tokens": 96,
+      "decode_tok_s": 7.44,
+      "decode_l1_hit": 0.3844,
+      "decode_l2_ubc_hit": 0.4744,
+      "decode_la_hits": 8928,
+      "decode_la_sub": 11408,
+      "decode_io_wait_ms": 4411.13,
+      "active_metal_gib": 5.8,
+      "governor": {
+        "base_slots": 45,
+        "current_slots": 16,
+        "throttle_events": 4,
+        "recover_events": 7,
+        "last_pressure": {
+          "available": true,
+          "pressure_level": 1,
+          "compressor_gib": 5.114,
+          "wired_gib": 9.034,
+          "free_gib": 0.149,
+          "file_ubc_gib": 7.883
+        }
+      },
+      "pressure_mid": {
+        "available": true,
+        "pressure_level": 2,
+        "compressor_gib": 8.911,
+        "wired_gib": 5.477,
+        "free_gib": 1.023,
+        "file_ubc_gib": 2.62
+      },
+      "pressure_post": {
+        "available": true,
+        "pressure_level": 1,
+        "compressor_gib": 5.157,
+        "wired_gib": 9.507,
+        "free_gib": 0.196,
+        "file_ubc_gib": 7.597
+      }
+    },
+    "16k_chunk512": {
+      "prompt_tokens": 16348,
+      "attn_chunk_size": 512,
+      "needle_correct": true,
+      "prefill_s": 54.99,
+      "prefill_tok_s": 297.3,
+      "prefill_nocache_reads": 13169,
+      "prefill_peak_metal_gib": 8.56,
+      "gen_tokens": 96,
+      "decode_tok_s": 6.48,
+      "decode_l1_hit": 0.387,
+      "decode_l2_ubc_hit": 0.3831,
+      "decode_la_hits": 8812,
+      "decode_la_sub": 11286,
+      "decode_io_wait_ms": 5359.24,
+      "active_metal_gib": 5.8,
+      "governor": {
+        "base_slots": 45,
+        "current_slots": 16,
+        "throttle_events": 4,
+        "recover_events": 7,
+        "last_pressure": {
+          "available": true,
+          "pressure_level": 1,
+          "compressor_gib": 5.829,
+          "wired_gib": 9.929,
+          "free_gib": 0.283,
+          "file_ubc_gib": 5.566
+        }
+      },
+      "pressure_mid": {
+        "available": true,
+        "pressure_level": 2,
+        "compressor_gib": 8.721,
+        "wired_gib": 5.677,
+        "free_gib": 1.274,
+        "file_ubc_gib": 2.959
+      },
+      "pressure_post": {
+        "available": true,
+        "pressure_level": 1,
+        "compressor_gib": 5.936,
+        "wired_gib": 9.914,
+        "free_gib": 0.3,
+        "file_ubc_gib": 6.136
+      }
+    }
+  }
+}
