@@ -285,6 +285,14 @@ class SlabManifest:
         for fname in layers.values():
             if not fname or Path(fname).name != fname or fname in (".", ".."):
                 raise ValueError(f"Invalid slab filename in manifest: {fname!r}")
+        if len(set(layers.values())) != len(layers):
+            raise ValueError(f"Duplicate/aliased slab filenames in manifest: {layers!r}")
+        for b in moe_block_indices:
+            expected_fname = f"layer_{b:02d}.slab"
+            if layers[str(b)] != expected_fname:
+                raise ValueError(
+                    f"Manifest slab binding mismatch for block {b}: got {layers[str(b)]!r}, expected {expected_fname!r}"
+                )
         return cls(
             format=str(d["format"]),
             source_repo=str(d.get("source_repo", "")),
@@ -298,8 +306,19 @@ class SlabManifest:
 
     def save(self, path: Path) -> None:
         tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self.to_dict(), indent=2))
+        with open(tmp, "wb") as fh:
+            fh.write(json.dumps(self.to_dict(), indent=2).encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
         tmp.replace(path)
+        try:
+            dir_fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
 
     @classmethod
     def load(cls, path: Path) -> "SlabManifest":

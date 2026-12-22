@@ -207,7 +207,7 @@ class PagedMXFP4Experts(nn.Module):
                     self.cache.stats.prefill_nocache_reads += 1
                     self.cache.stats.io_wait_seconds += time.perf_counter() - t0_sync
                     if admit:
-                        self.cache._insert_probation(e, tup)
+                        self.cache.admit(e, tup)
                     else:
                         self.cache.stats.bypass_reads += 1
                 else:
@@ -603,6 +603,33 @@ def load_paged_mistral5(
     try:
         lm = LanguageModel(text_cfg)
 
+        # Independently verify manifest geometry against model config before attaching slabs!
+        model_moe_bids = [
+            bid
+            for bid, layer in enumerate(lm.layers)
+            if getattr(getattr(layer, "ffn", None), "experts", None) is not None
+        ]
+        if sorted(model_moe_bids) != sorted(store.manifest.moe_block_indices):
+            raise ValueError(
+                f"Model MoE block indices {sorted(model_moe_bids)} != manifest moe_block_indices "
+                f"{sorted(store.manifest.moe_block_indices)}"
+            )
+        moe_cfg = params.get("moe") or {}
+        if int(moe_cfg.get("num_experts", -1)) != store.manifest.num_experts:
+            raise ValueError(
+                f"Model num_experts ({moe_cfg.get('num_experts')}) != manifest ({store.manifest.num_experts})"
+            )
+        if int(moe_cfg.get("expert_latent_dim", -1)) != store.manifest.layout.expert_latent_dim:
+            raise ValueError(
+                f"Model expert_latent_dim ({moe_cfg.get('expert_latent_dim')}) != manifest "
+                f"({store.manifest.layout.expert_latent_dim})"
+            )
+        if int(moe_cfg.get("expert_hidden_dim", -1)) != store.manifest.layout.expert_hidden_dim:
+            raise ValueError(
+                f"Model expert_hidden_dim ({moe_cfg.get('expert_hidden_dim')}) != manifest "
+                f"({store.manifest.layout.expert_hidden_dim})"
+            )
+
         # Quantize dense trunk / embed / lm_head structure to match trunk.safetensors before loading weights
         tq = store.manifest.trunk_quant or {}
         trunk_bits = int(tq.get("bits", 0))
@@ -651,7 +678,7 @@ def load_paged_mistral5(
 
             nn.quantize(lm, class_predicate=_pred)
 
-        # Strict trunk integrity verification: require exact 1-to-1 key and shape match!
+        # Strict trunk integrity verification: require exact 1-to-1 key, shape, AND dtype match!
         expected_params = dict(tree_flatten(lm.parameters()))
         weights = mx.load(str(trunk_path))
         missing_keys = sorted(set(expected_params.keys()) - set(weights.keys()))
@@ -665,6 +692,16 @@ def load_paged_mistral5(
             got_arr = weights[k]
             if tuple(got_arr.shape) != tuple(exp_arr.shape):
                 raise ValueError(f"Trunk tensor shape mismatch for {k}: got {got_arr.shape}, expected {exp_arr.shape}")
+            if exp_arr.dtype == mx.uint32 and got_arr.dtype != mx.uint32:
+                raise ValueError(
+                    f"Trunk packed weight dtype mismatch for {k}: got {got_arr.dtype}, expected uint32"
+                )
+            if exp_arr.dtype != mx.uint32 and got_arr.dtype == mx.uint32:
+                raise ValueError(
+                    f"Trunk tensor dtype mismatch for {k}: got unexpected uint32, expected {exp_arr.dtype}"
+                )
+            if got_arr.dtype not in (exp_arr.dtype, mx.bfloat16, mx.float16, mx.float32) and exp_arr.dtype != mx.uint32:
+                raise ValueError(f"Trunk tensor unsupported dtype for {k}: got {got_arr.dtype}, expected {exp_arr.dtype}")
 
         lm.load_weights(list(weights.items()), strict=True)
         mx.eval(lm.parameters())

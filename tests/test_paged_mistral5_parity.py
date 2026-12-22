@@ -746,6 +746,7 @@ def test_http_range_rejects_wrong_content_range_oversized_and_changed_etag(tmp_p
             if case == "oversized" and s == 10:
                 body = payload[10:22]  # 12 bytes when 4 requested!
                 self.send_response(206)
+                self.send_header("ETag", '"v1"')
                 self.send_header("Content-Range", f"bytes {s}-{e}/{len(payload)}")
                 self.send_header("Connection", "close")
                 self.end_headers()

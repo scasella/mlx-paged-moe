@@ -263,6 +263,12 @@ def _make_handler(
                     messages = req.get("messages")
                     if not isinstance(messages, list) or not messages:
                         raise ValueError("`messages` must be a non-empty list")
+                    for idx_m, m in enumerate(messages):
+                        if not isinstance(m, dict):
+                            raise ValueError(f"`messages[{idx_m}]` must be a JSON object")
+                        role = m.get("role")
+                        if not isinstance(role, str) or not role:
+                            raise ValueError(f"`messages[{idx_m}].role` must be a non-empty string")
                     prompt_ids = session.tok.encode_messages(messages, enable_thinking=enable_thinking)
                 else:
                     prompt = req.get("prompt")
@@ -311,10 +317,17 @@ def _make_handler(
                         cancel_event=cancel_event,
                     )
                 else:
-                    final_stats: dict[str, Any] = {}
+                    final_stats: dict[str, Any] | None = None
                     for delta in gen:
                         if delta.stats is not None:
                             final_stats = delta.stats
+                    if final_stats is None or final_stats.get("finish_reason") == "cancelled":
+                        self._send_error_json(
+                            503,
+                            "Generation interrupted by server shutdown or cancellation",
+                            "server_error",
+                        )
+                        return
                     usage = {
                         "prompt_tokens": final_stats.get("prompt_tokens", len(prompt_ids)),
                         "completion_tokens": final_stats.get("gen_tokens", 0),
@@ -434,7 +447,20 @@ def _make_handler(
                         }
                     )
 
-                fin_reason = (final_stats or {}).get("finish_reason", "stop")
+                if final_stats is None or final_stats.get("finish_reason") == "cancelled":
+                    self._write_sse(
+                        {
+                            "error": {
+                                "message": "Generation interrupted by server shutdown or cancellation",
+                                "type": "server_error",
+                                "code": 503,
+                            }
+                        }
+                    )
+                    self._write_sse("[DONE]")
+                    return
+
+                fin_reason = final_stats.get("finish_reason", "stop")
                 final_choice = (
                     {"index": 0, "delta": {}, "finish_reason": fin_reason}
                     if is_chat

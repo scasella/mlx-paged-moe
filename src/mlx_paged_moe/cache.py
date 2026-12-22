@@ -400,14 +400,26 @@ class SLRUExpertCache:
             self.stats.io_wait_seconds += time.perf_counter() - t0
 
         if admit:
-            if ei in self._ghost and self.protected_cap > 0:
-                del self._ghost[ei]
-                self._promote_to_protected(ei, val)
-            else:
-                self._insert_probation(ei, val)
+            self.admit(ei, val)
         else:
             self.stats.bypass_reads += 1
         return val
+
+    def admit(self, expert_id: int, value: Any) -> None:
+        """Admit a loaded expert tuple into SLRU (respecting ghost promotion and capacity)."""
+        ei = int(expert_id)
+        if ei in self._protected:
+            self._protected.move_to_end(ei)
+            return
+        if ei in self._probation:
+            val = self._probation.pop(ei)
+            self._promote_to_protected(ei, val)
+            return
+        if ei in self._ghost and self.protected_cap > 0:
+            del self._ghost[ei]
+            self._promote_to_protected(ei, value)
+        else:
+            self._insert_probation(ei, value)
 
     def warm_load(self, expert_ids: Sequence[int]) -> None:
         """Pre-populate cache up to capacity (enforcing `len(self) <= self.capacity`)."""

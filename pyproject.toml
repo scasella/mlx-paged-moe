@@ -7,7 +7,8 @@ name = "mlx-paged-moe"
 version = "0.1.0"
 description = "Dynamic-SLRU NVMe-paged native-MXFP4 MoE runtime with shortcut router-ahead prefetch for Apple Silicon MLX"
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.11"
 dependencies = [
     "mlx>=0.30.0",

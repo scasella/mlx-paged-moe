@@ -80,6 +80,9 @@ class TekkenChatTokenizer:
         replies (and optional `reasoning_content`) are preserved, enabling O(delta)
         multi-turn GDP + DSA KV cache reuse with zero re-prefill.
         """
+        for idx_m, m in enumerate(messages):
+            if not isinstance(m, dict):
+                raise ValueError(f"messages[{idx_m}] must be a dict, got {type(m).__name__}")
         if self.inst_id is None or self.einst_id is None:
             joined = "\n".join(f"{m.get('role', 'user')}: {self._flatten_content(m.get('content', ''))}" for m in messages)
             return self.encode(joined, add_bos=True)
@@ -285,7 +288,6 @@ class ConversationSession:
             try:
                 logits = self._prefill_chunks(delta_ids, cache)
                 self._cached_token_ids = list(prompt_ids)
-                t_prefill = time.perf_counter() - t0
                 pf_stats = aggregate_cache_stats(self.paged)
 
                 reset_cache_stats(self.paged)
@@ -298,6 +300,7 @@ class ConversationSession:
                 decode_steps = 0
 
                 nxt = sample_next_token(logits, cfg, generated_ids)
+                t_prefill = time.perf_counter() - t0
                 t_dec0 = time.perf_counter()
 
                 for step in range(max_tokens):

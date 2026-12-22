@@ -48,6 +48,55 @@ from .slab import (
 
 MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024  # 64 MiB safety ceiling
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$")
+_SAFETENSORS_DTYPE_BYTES: dict[str, int] = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E4M3": 1,
+    "F8_E5M2": 1,
+    "U16": 2,
+    "I16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "U32": 4,
+    "I32": 4,
+    "F32": 4,
+    "U64": 8,
+    "I64": 8,
+    "F64": 8,
+}
+
+
+def _validate_safetensors_tensor_meta(
+    key: str, meta: dict[str, Any], *, data_start: int, file_size: int | None
+) -> tuple[int, int]:
+    offsets = meta.get("data_offsets")
+    if not isinstance(offsets, list) or len(offsets) != 2:
+        raise ValueError(f"Invalid data_offsets for {key}: {offsets!r}")
+    s, e = int(offsets[0]), int(offsets[1])
+    if s < 0 or e < s:
+        raise ValueError(f"Invalid tensor byte range for {key}: {s}..{e}")
+    dtype = str(meta.get("dtype", ""))
+    shape = meta.get("shape")
+    if dtype not in _SAFETENSORS_DTYPE_BYTES or not isinstance(shape, list):
+        raise ValueError(f"Invalid dtype/shape metadata for {key}: dtype={dtype!r}, shape={shape!r}")
+    n_elem = 1
+    for dim in shape:
+        d = int(dim)
+        if d < 0:
+            raise ValueError(f"Negative dimension in shape for {key}: {shape!r}")
+        n_elem *= d
+    expected_nbytes = n_elem * _SAFETENSORS_DTYPE_BYTES[dtype]
+    if (e - s) != expected_nbytes:
+        raise ValueError(
+            f"Tensor byte span mismatch for {key}: offsets span {e - s} bytes, "
+            f"expected {expected_nbytes} for {dtype} {shape}"
+        )
+    if file_size is not None and (data_start + e) > file_size:
+        raise ValueError(
+            f"Tensor {key} range [{data_start + s}, {data_start + e}) exceeds object size {file_size}"
+        )
+    return s, e
 
 
 def _pread_exact(fd: int, size: int, offset: int, label: str) -> bytes:
@@ -116,13 +165,14 @@ class _DirectSafetensorsReader:
         self.path = Path(path)
         self.fd = os.open(str(self.path), os.O_RDONLY)
         try:
+            self.file_size = os.fstat(self.fd).st_size
             if sys.platform == "darwin":
                 try:
                     fcntl.fcntl(self.fd, _DARWIN_F_NOCACHE, 1)
                 except OSError:
                     pass
             hdr_len = struct.unpack("<Q", _pread_exact(self.fd, 8, 0, f"{self.path} header len"))[0]
-            if hdr_len == 0 or hdr_len > MAX_SAFETENSORS_HEADER_BYTES:
+            if hdr_len == 0 or hdr_len > MAX_SAFETENSORS_HEADER_BYTES or (8 + hdr_len) > self.file_size:
                 raise ValueError(f"Invalid safetensors header size in {self.path}: {hdr_len} bytes")
             raw_hdr = _pread_exact(self.fd, hdr_len, 8, f"{self.path} header")
             self.header: dict[str, Any] = json.loads(raw_hdr.decode("utf-8"))
@@ -133,9 +183,9 @@ class _DirectSafetensorsReader:
 
     def read_bytes(self, key: str) -> bytes:
         meta = self.header[key]
-        start, end = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
-        if end < start:
-            raise ValueError(f"Invalid tensor offsets for {key}: {start}..{end}")
+        start, end = _validate_safetensors_tensor_meta(
+            key, meta, data_start=self.data_start, file_size=self.file_size
+        )
         return _pread_exact(self.fd, end - start, self.data_start + start, f"{self.path}:{key}")
 
     def read_mlx(self, key: str) -> mx.array:
@@ -209,16 +259,24 @@ class _HttpRangeSafetensorsStreamer:
 
     def _record_or_check_identity(self, etag: str | None, total_size: int | None) -> None:
         with self._lock:
-            if etag:
-                norm_etag = etag.strip()
-                if self._expected_etag is None:
+            norm_etag = etag.strip() if etag else None
+            if self._expected_etag is None:
+                if norm_etag:
                     self._expected_etag = norm_etag
-                elif self._expected_etag != norm_etag:
+            else:
+                if not norm_etag:
+                    raise ValueError(
+                        f"Remote ETag disappeared mid-download for {self.origin_url} "
+                        f"(expected {self._expected_etag!r})"
+                    )
+                if self._expected_etag != norm_etag:
                     raise ValueError(
                         f"Remote ETag changed mid-download for {self.origin_url}: "
                         f"{self._expected_etag!r} -> {norm_etag!r}"
                     )
             if total_size is not None:
+                if total_size <= 0:
+                    raise ValueError(f"Invalid remote object total size: {total_size}")
                 if self._expected_total_size is None:
                     self._expected_total_size = total_size
                 elif self._expected_total_size != total_size:
@@ -239,12 +297,19 @@ class _HttpRangeSafetensorsStreamer:
         resp_start = int(m.group(1))
         resp_end = int(m.group(2))
         total_str = m.group(3)
-        if resp_start != req_start or resp_end != req_end_inclusive:
+        if resp_end < resp_start or resp_start != req_start or resp_end != req_end_inclusive:
             raise ValueError(
                 f"Content-Range mismatch: requested bytes={req_start}-{req_end_inclusive}, "
                 f"server returned {header_val!r}"
             )
-        return int(total_str) if total_str != "*" else None
+        if total_str != "*":
+            total_int = int(total_str)
+            if total_int <= 0 or resp_end >= total_int:
+                raise ValueError(
+                    f"Impossible Content-Range total size: {header_val!r} (end {resp_end} >= total {total_int})"
+                )
+            return total_int
+        return None
 
     def _get_active_url(self, *, force_refresh: bool = False) -> tuple[str, dict[str, str]]:
         now = time.monotonic()
@@ -386,6 +451,10 @@ class _HttpRangeSafetensorsStreamer:
                 f"Invalid safetensors header length for {self.origin_url}: {hdr_len} bytes "
                 f"(ceiling={MAX_SAFETENSORS_HEADER_BYTES})"
             )
+        if self._expected_total_size is not None and (8 + hdr_len) > self._expected_total_size:
+            raise ValueError(
+                f"Safetensors header end {8 + hdr_len} exceeds object size {self._expected_total_size}"
+            )
         raw_hdr = self._fetch_range_bytes(8, 8 + hdr_len)
         self.header = json.loads(bytes(raw_hdr).decode("utf-8"))
         self.data_start = 8 + hdr_len
@@ -394,8 +463,12 @@ class _HttpRangeSafetensorsStreamer:
         """Sort needed keys by file offset and coalesce into contiguous <= batch_bytes Range batches."""
         items: list[tuple[int, int, str]] = []
         for k in keys:
-            s, e = self.header[k]["data_offsets"]
-            items.append((self.data_start + int(s), self.data_start + int(e), k))
+            if k not in self.header:
+                raise KeyError(f"Key {k!r} missing from safetensors header of {self.origin_url}")
+            s, e = _validate_safetensors_tensor_meta(
+                k, self.header[k], data_start=self.data_start, file_size=self._expected_total_size
+            )
+            items.append((self.data_start + s, self.data_start + e, k))
         items.sort(key=lambda x: x[0])
 
         batches: list[tuple[int, int, list[tuple[str, int, int]]]] = []
@@ -645,6 +718,7 @@ def _build_pack_fingerprint(
     source_id: str,
     revision: str | None,
     params_bytes: bytes,
+    tekken_bytes: bytes,
     index_bytes: bytes,
     layout: ExpertSlabLayout,
     trunk_quant: dict[str, Any],
@@ -654,6 +728,7 @@ def _build_pack_fingerprint(
         "source_id": source_id,
         "revision": revision or "",
         "params_sha256": hashlib.sha256(params_bytes).hexdigest(),
+        "tekken_sha256": hashlib.sha256(tekken_bytes).hexdigest(),
         "index_sha256": hashlib.sha256(index_bytes).hexdigest(),
         "stride": layout.record_stride_bytes,
         "alignment": layout.alignment,
@@ -661,6 +736,36 @@ def _build_pack_fingerprint(
         "trunk_quant": trunk_quant,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _expected_expert_src_specs(layout: ExpertSlabLayout) -> dict[tuple[str, str], tuple[Any, tuple[tuple[str, tuple[int, ...]], ...]]]:
+    """Return allowed `(safetensors_dtype, shape)` pairs for every MXFP4 expert source tensor."""
+    l_dim = layout.expert_latent_dim
+    h_dim = layout.expert_hidden_dim
+    return {
+        ("w1", "weight"): (layout.fields[0], (("U8", (h_dim, l_dim // 2)), ("U32", (h_dim, l_dim // 8)))),
+        ("w1", "weight_scale"): (layout.fields[1], (("U8", (h_dim, l_dim // 32)),)),
+        ("w2", "weight"): (layout.fields[2], (("U8", (l_dim, h_dim // 2)), ("U32", (l_dim, h_dim // 8)))),
+        ("w2", "weight_scale"): (layout.fields[3], (("U8", (l_dim, h_dim // 32)),)),
+    }
+
+
+def _probe_url_identity(url: str, auth_headers: dict[str, str], timeout: float = 30.0) -> tuple[str | None, int | None]:
+    import requests
+
+    with requests.get(
+        url,
+        headers={**auth_headers, "Range": "bytes=0-0"},
+        timeout=timeout,
+        allow_redirects=True,
+        stream=True,
+    ) as r:
+        r.raise_for_status()
+        etag = (r.headers.get("ETag") or "").strip() or None
+        total = None
+        if r.status_code == 206:
+            total = _HttpRangeSafetensorsStreamer._validate_content_range(r.headers.get("Content-Range"), 0, 0)
+        return etag, total
 
 
 def repack_mistral5_mxfp4(
@@ -699,26 +804,15 @@ def repack_mistral5_mxfp4(
     manifest_path = slabs_dir / "manifest.json"
     state_path = slabs_dir / "_repack_state.json"
     trunk_parts_dir = slabs_dir / "_trunk_parts"
-    pending_path = trunk_parts_dir / "_pending_cross_shard.safetensors"
     tmp_dir = out / "_stream_tmp"
 
-    # Never mutate slabs while a live completed manifest.json exists!
-    if manifest_path.exists():
-        if not force:
-            raise FileExistsError(
-                f"Completed pack already exists at {out} ({manifest_path}). "
-                "Use a new --out-dir or pass --force to overwrite."
-            )
-        manifest_path.unlink()
-        if state_path.exists():
-            state_path.unlink()
-        if trunk_parts_dir.exists():
-            shutil.rmtree(trunk_parts_dir)
-        trunk_existing = out / "trunk.safetensors"
-        if trunk_existing.exists():
-            trunk_existing.unlink()
-
-    slabs_dir.mkdir(parents=True, exist_ok=True)
+    # Refuse to overwrite an existing completed pack unless force=True (and never delete it before fetching valid new metadata!)
+    had_completed_manifest = manifest_path.exists()
+    if had_completed_manifest and not force:
+        raise FileExistsError(
+            f"Completed pack already exists at {out} ({manifest_path}). "
+            "Use a new --out-dir or pass --force to overwrite."
+        )
 
     # Pin immutable HF commit SHA upfront so metadata + all shards come from the exact same revision
     pinned_revision: str | None = revision
@@ -730,7 +824,7 @@ def repack_mistral5_mxfp4(
             raise RuntimeError(f"Could not resolve immutable commit SHA for {hf_repo}@{revision!r}")
         pinned_revision = str(info.sha)
 
-    # 1. Fetch fresh metadata files into memory/staging so changed sources can never silently reuse stale files
+    # 1. Fetch & parse fresh metadata BEFORE modifying any existing files on disk!
     meta_files = ("params.json", "tekken.json", "consolidated.safetensors.index.json")
     fetched_meta: dict[str, bytes] = {}
     if base_url is not None:
@@ -743,17 +837,14 @@ def repack_mistral5_mxfp4(
             fetched_meta[fn] = r.content
     elif hf_repo is not None:
         from huggingface_hub import hf_hub_download
+        import tempfile
 
-        meta_stage = slabs_dir / "_meta_stage"
-        meta_stage.mkdir(exist_ok=True)
-        try:
+        with tempfile.TemporaryDirectory(prefix="mlx_paged_meta_") as mtd:
             for fn in meta_files:
                 local_p = Path(
-                    hf_hub_download(hf_repo, fn, revision=pinned_revision, local_dir=str(meta_stage))
+                    hf_hub_download(hf_repo, fn, revision=pinned_revision, local_dir=mtd)
                 )
                 fetched_meta[fn] = local_p.read_bytes()
-        finally:
-            shutil.rmtree(meta_stage, ignore_errors=True)
     else:
         assert src_dir is not None
         for fn in meta_files:
@@ -775,12 +866,7 @@ def repack_mistral5_mxfp4(
         bits=4,
         alignment=alignment,
     )
-    field_by_src = {
-        ("w1", "weight"): layout.fields[0],
-        ("w1", "weight_scale"): layout.fields[1],
-        ("w2", "weight"): layout.fields[2],
-        ("w2", "weight_scale"): layout.fields[3],
-    }
+    expert_src_specs = _expected_expert_src_specs(layout)
     trunk_quant = {
         "bits": trunk_bits,
         "group_size": group_size,
@@ -792,10 +878,20 @@ def repack_mistral5_mxfp4(
         source_id=source_id,
         revision=pinned_revision,
         params_bytes=fetched_meta["params.json"],
+        tekken_bytes=fetched_meta["tekken.json"],
         index_bytes=fetched_meta["consolidated.safetensors.index.json"],
         layout=layout,
         trunk_quant=trunk_quant,
     )
+
+    # Now that fresh metadata is verified, invalidate prior completed pack if force=True
+    slabs_dir.mkdir(parents=True, exist_ok=True)
+    if had_completed_manifest and force:
+        manifest_path.unlink(missing_ok=True)
+        state_path.unlink(missing_ok=True)
+        if trunk_parts_dir.exists():
+            shutil.rmtree(trunk_parts_dir)
+        (out / "trunk.safetensors").unlink(missing_ok=True)
 
     # Validate or initialize resumable state against immutable fingerprint
     if state_path.exists():
@@ -806,11 +902,11 @@ def repack_mistral5_mxfp4(
                     f"Existing incomplete pack state in {state_path} does not match current source/revision/config "
                     "(fingerprint mismatch). Use a clean --out-dir or pass --force."
                 )
-            state = {"version": 2, "fingerprint": pack_fingerprint, "shards": {}}
+            state = {"version": 3, "fingerprint": pack_fingerprint, "shards": {}}
             if trunk_parts_dir.exists():
                 shutil.rmtree(trunk_parts_dir)
     else:
-        state = {"version": 2, "fingerprint": pack_fingerprint, "shards": {}}
+        state = {"version": 3, "fingerprint": pack_fingerprint, "shards": {}}
 
     # Write verified metadata files atomically
     for fn, content in fetched_meta.items():
@@ -878,10 +974,10 @@ def repack_mistral5_mxfp4(
     pending_dense: dict[str, mx.array] = {}
     shards_state: dict[str, Any] = dict(state.get("shards") or {})
 
-    # Verify any previously completed shards strictly against on-disk slab bytes + part hash!
+    # Verify any previously completed shards strictly against source identity + on-disk slab bytes + part + pending snapshot!
     verified_completed: set[str] = set()
+    last_verified_rec: dict[str, Any] | None = None
     sorted_shards = sorted(shard_to_keys)
-    # Only allow prefix skipping if pending cross-shard state is consistent
     prefix_intact = True
     for sh_idx, sh_name in enumerate(sorted_shards):
         rec = shards_state.get(sh_name)
@@ -892,13 +988,33 @@ def repack_mistral5_mxfp4(
         spans = rec.get("slab_spans") or []
         touched_bids = {int(sp[0]) for sp in spans}
         try:
+            # Verify source shard identity has NOT changed since it was packed!
+            if src_dir is not None:
+                src_sh = Path(src_dir) / sh_name
+                if not src_sh.exists() or _sha256_file(src_sh) != rec.get("source_sha256"):
+                    raise ValueError("local source shard changed on disk")
+            elif base_url is not None:
+                rec_etag = rec.get("source_etag")
+                rec_size = rec.get("source_size")
+                if not rec_etag or rec_size is None:
+                    raise ValueError("direct URL lacks stable ETag/size identity; cannot safely skip")
+                cur_etag, cur_size = _probe_url_identity(f"{base_url.rstrip('/')}/{sh_name}", {})
+                if cur_etag != rec_etag or cur_size != rec_size:
+                    raise ValueError("direct URL shard ETag/size changed")
+
             if any(not slab_size_valid.get(b, False) for b in touched_bids):
                 raise ValueError("slab size invalid before resume")
             if _sha256_file(part_path) != rec.get("part_sha256"):
                 raise ValueError("trunk part checksum mismatch")
             if _hash_slab_spans(slab_fds, spans) != rec.get("slab_sha256"):
                 raise ValueError("slab byte checksum mismatch")
+            pend_name = rec.get("pending_file")
+            if pend_name is not None:
+                pend_p = trunk_parts_dir / str(pend_name)
+                if not pend_p.exists() or _sha256_file(pend_p) != rec.get("pending_sha256"):
+                    raise ValueError("pending cross-shard snapshot missing or checksum mismatch")
             verified_completed.add(sh_name)
+            last_verified_rec = rec
             for bid_f, eid_f, fname_f in rec.get("expert_fields") or []:
                 written_expert_fields.add((int(bid_f), int(eid_f), str(fname_f)))
         except Exception as exc:
@@ -908,14 +1024,11 @@ def repack_mistral5_mxfp4(
             )
             prefix_intact = False
 
-    if verified_completed and pending_path.exists():
-        # Load pending cross-shard tensors saved after the last verified shard (if all verified shards are contiguous)
-        loaded_pend = mx.load(str(pending_path))
+    if last_verified_rec is not None and last_verified_rec.get("pending_file") is not None:
+        loaded_pend = mx.load(str(trunk_parts_dir / str(last_verified_rec["pending_file"])))
         for pk, pv in loaded_pend.items():
             if pk != "_empty":
                 pending_dense[pk] = pv
-    elif not verified_completed and pending_path.exists():
-        pending_path.unlink()
 
     # Only weights whose qscale_weight is still pending (in unverified shards or pending_dense) await FP8 scaling
     weights_needing_qscale: set[str] = {
@@ -987,6 +1100,39 @@ def repack_mistral5_mxfp4(
                 )
             )
 
+    def _write_verified_expert_field(
+        k: str,
+        match: re.Match[str],
+        raw_data: bytes | memoryview,
+        meta_dtype: str,
+        meta_shape: tuple[int, ...],
+        *,
+        touched_bids: set[int],
+        shard_spans: list[list[int]],
+        shard_expert_fields: list[list[Any]],
+    ) -> None:
+        raw_slot = int(match.group(1))
+        exp_id = int(match.group(2))
+        proj = match.group(3)
+        kind = match.group(4)
+        bid = raw_moe_slot_to_bid[raw_slot]
+        if exp_id < 0 or exp_id >= num_experts:
+            raise ValueError(f"{k}: expert_id {exp_id} out of range [0, {num_experts})")
+        field, allowed_specs = expert_src_specs[(proj, kind)]
+        if (meta_dtype, meta_shape) not in allowed_specs:
+            raise ValueError(
+                f"{k}: unexpected expert tensor metadata dtype={meta_dtype!r} shape={meta_shape}; "
+                f"expected one of {allowed_specs}"
+            )
+        if len(raw_data) != field.nbytes:
+            raise ValueError(f"{k}: byte mismatch {len(raw_data)} != {field.nbytes}")
+        file_off = exp_id * layout.record_stride_bytes + field.offset
+        pwrite_all(slab_fds[bid], raw_data, file_off)
+        touched_bids.add(bid)
+        shard_spans.append([bid, file_off, field.nbytes])
+        shard_expert_fields.append([bid, exp_id, field.name])
+        written_expert_fields.add((bid, exp_id, field.name))
+
     try:
         for sh_idx, sh_name in enumerate(sorted_shards):
             part_path = trunk_parts_dir / f"part_{sh_idx:03d}.safetensors"
@@ -1005,6 +1151,9 @@ def repack_mistral5_mxfp4(
             shard_spans: list[list[int]] = []
             shard_expert_fields: list[list[Any]] = []
             touched_bids: set[int] = set()
+            source_sha256: str | None = None
+            source_etag: str | None = None
+            source_size: int | None = None
 
             if use_http_range:
                 if base_url is not None:
@@ -1025,6 +1174,8 @@ def repack_mistral5_mxfp4(
                     subrange_bytes=http_subrange_bytes,
                     io_workers=http_workers,
                 ) as streamer:
+                    source_etag = streamer._expected_etag
+                    source_size = streamer._expected_total_size
                     planned = streamer.plan_batches(keys)
                     planned_bytes = sum(e - s for s, e, _ in planned)
                     print(
@@ -1039,27 +1190,21 @@ def repack_mistral5_mxfp4(
                         for k, abs_s, abs_e in items:
                             rel_s = abs_s - b_start
                             rel_e = abs_e - b_start
+                            meta = streamer.header[k]
                             m = _EXPERT_RE.match(k)
                             if m is not None:
-                                raw_slot = int(m.group(1))
-                                exp_id = int(m.group(2))
-                                proj = m.group(3)
-                                kind = m.group(4)
-                                bid = raw_moe_slot_to_bid[raw_slot]
-                                if exp_id < 0 or exp_id >= num_experts:
-                                    raise ValueError(f"{k}: expert_id {exp_id} out of range [0, {num_experts})")
-                                field = field_by_src[(proj, kind)]
-                                if (rel_e - rel_s) != field.nbytes:
-                                    raise ValueError(f"{k}: byte mismatch {rel_e - rel_s} != {field.nbytes}")
-                                file_off = exp_id * layout.record_stride_bytes + field.offset
-                                pwrite_all(slab_fds[bid], mv[rel_s:rel_e], file_off)
-                                touched_bids.add(bid)
-                                shard_spans.append([bid, file_off, field.nbytes])
-                                shard_expert_fields.append([bid, exp_id, field.name])
-                                written_expert_fields.add((bid, exp_id, field.name))
+                                _write_verified_expert_field(
+                                    k,
+                                    m,
+                                    mv[rel_s:rel_e],
+                                    str(meta["dtype"]),
+                                    tuple(int(d) for d in meta["shape"]),
+                                    touched_bids=touched_bids,
+                                    shard_spans=shard_spans,
+                                    shard_expert_fields=shard_expert_fields,
+                                )
                                 n_exp_tensors += 1
                             else:
-                                meta = streamer.header[k]
                                 raw_dense[k] = _raw_bytes_to_mlx(mv[rel_s:rel_e], meta["dtype"], tuple(meta["shape"]), k)
                         mv.release()
                         del buf
@@ -1098,35 +1243,31 @@ def repack_mistral5_mxfp4(
                 else:
                     assert src_dir is not None
                     sh_path = Path(src_dir) / sh_name
+                    source_sha256 = _sha256_file(sh_path)
 
                 with _DirectSafetensorsReader(sh_path) as sr:
                     for k in keys:
+                        meta = sr.header[k]
                         m = _EXPERT_RE.match(k)
                         if m is not None:
-                            raw_slot = int(m.group(1))
-                            exp_id = int(m.group(2))
-                            proj = m.group(3)
-                            kind = m.group(4)
-                            bid = raw_moe_slot_to_bid[raw_slot]
-                            if exp_id < 0 or exp_id >= num_experts:
-                                raise ValueError(f"{k}: expert_id {exp_id} out of range [0, {num_experts})")
-                            field = field_by_src[(proj, kind)]
                             raw_bytes = sr.read_bytes(k)
-                            if len(raw_bytes) != field.nbytes:
-                                raise ValueError(f"{k}: byte mismatch {len(raw_bytes)} != {field.nbytes}")
-                            file_off = exp_id * layout.record_stride_bytes + field.offset
-                            pwrite_all(slab_fds[bid], raw_bytes, file_off)
-                            touched_bids.add(bid)
-                            shard_spans.append([bid, file_off, field.nbytes])
-                            shard_expert_fields.append([bid, exp_id, field.name])
-                            written_expert_fields.add((bid, exp_id, field.name))
+                            _write_verified_expert_field(
+                                k,
+                                m,
+                                raw_bytes,
+                                str(meta["dtype"]),
+                                tuple(int(d) for d in meta["shape"]),
+                                touched_bids=touched_bids,
+                                shard_spans=shard_spans,
+                                shard_expert_fields=shard_expert_fields,
+                            )
                             n_exp_tensors += 1
                         else:
                             raw_dense[k] = sr.read_mlx(k)
 
             packed_part: dict[str, mx.array] = {}
             _emit_ready_dense(raw_dense, packed_part)
-            # Carry forward any cross-shard unresolved weights/qscales/GDP pieces
+            # Carry forward any cross-shard unresolved weights/qscales/GDP pieces in an immutable per-shard snapshot!
             pending_dense = raw_dense
 
             part_tmp = part_path.with_name(f"{part_path.stem}_tmp.safetensors")
@@ -1137,13 +1278,16 @@ def repack_mistral5_mxfp4(
             _fsync_file_path(part_tmp)
             part_tmp.replace(part_path)
 
+            pending_file_name: str | None = None
+            pending_sha256: str | None = None
             if pending_dense:
-                pend_tmp = pending_path.with_name(f"{pending_path.stem}_tmp.safetensors")
+                pending_file_name = f"pending_{sh_idx:03d}.safetensors"
+                cur_pend_path = trunk_parts_dir / pending_file_name
+                pend_tmp = cur_pend_path.with_name(f"{cur_pend_path.stem}_tmp.safetensors")
                 mx.save_safetensors(str(pend_tmp), pending_dense)
                 _fsync_file_path(pend_tmp)
-                pend_tmp.replace(pending_path)
-            elif pending_path.exists():
-                pending_path.unlink()
+                pend_tmp.replace(cur_pend_path)
+                pending_sha256 = _sha256_file(cur_pend_path)
 
             # Durable fsync of touched slabs BEFORE computing checksum and committing resumable state
             for bid in sorted(touched_bids):
@@ -1164,10 +1308,15 @@ def repack_mistral5_mxfp4(
                 "slab_sha256": shard_slab_sha,
                 "slab_spans": shard_spans,
                 "expert_fields": shard_expert_fields,
+                "pending_file": pending_file_name,
+                "pending_sha256": pending_sha256,
+                "source_sha256": source_sha256,
+                "source_etag": source_etag,
+                "source_size": source_size,
             }
             _atomic_write_text(
                 state_path,
-                json.dumps({"version": 2, "fingerprint": pack_fingerprint, "shards": shards_state}, indent=2),
+                json.dumps({"version": 3, "fingerprint": pack_fingerprint, "shards": shards_state}, indent=2),
             )
             dt = time.perf_counter() - t0
             print(
@@ -1234,7 +1383,6 @@ def repack_mistral5_mxfp4(
         mx.save_safetensors(str(trunk_tmp), merged_trunk)
         _fsync_file_path(trunk_tmp)
         trunk_tmp.replace(out / "trunk.safetensors")
-        shutil.rmtree(trunk_parts_dir)
     finally:
         for fd in slab_fds.values():
             os.close(fd)
@@ -1250,8 +1398,21 @@ def repack_mistral5_mxfp4(
         layers=layer_files,
         trunk_quant=trunk_quant,
     )
-    manifest.save(manifest_path)
-    _fsync_file_path(manifest_path)
+    # Sync temporary manifest BEFORE replacing live manifest.json, then clean up recovery files only after commit!
+    manifest_tmp = manifest_path.with_suffix(".json.tmp")
+    manifest_tmp.write_text(json.dumps(manifest.to_dict(), indent=2))
+    _fsync_file_path(manifest_tmp)
+    manifest_tmp.replace(manifest_path)
+    try:
+        dir_fd = os.open(str(slabs_dir), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+    if trunk_parts_dir.exists():
+        shutil.rmtree(trunk_parts_dir)
     if state_path.exists():
         state_path.unlink()
 

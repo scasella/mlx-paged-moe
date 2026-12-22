@@ -374,6 +374,31 @@ def test_stop_strings_earliest_match_and_server_hardening(tmp_path: Path, monkey
         )
         assert bad.status_code == 400
 
+        # Invalid chat messages=[null] -> clean 400 JSON error (never uncaught AttributeError!)
+        bad_msg = requests.post(
+            f"{base}/v1/chat/completions",
+            json={"messages": [None], "max_tokens": 4},
+            timeout=10,
+        )
+        assert bad_msg.status_code == 400
+        assert "messages[0]" in bad_msg.json()["error"]["message"]
+
+        # Interrupted / cancelled non-streaming turn MUST return 503 (never empty HTTP 200!)
+        orig_stream = sess.stream_from_token_ids
+
+        def _cancelled_stream(*args, **kwargs):
+            from mlx_paged_moe.session import StreamDelta
+            yield StreamDelta(finish_reason="cancelled", stats={"finish_reason": "cancelled", "content": ""})
+
+        monkeypatch.setattr(sess, "stream_from_token_ids", _cancelled_stream)
+        r_cancel = requests.post(
+            f"{base}/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 2, "stream": False},
+            timeout=10,
+        )
+        assert r_cancel.status_code == 503
+        monkeypatch.setattr(sess, "stream_from_token_ids", orig_stream)
+
         # Streaming /v1/completions final chunk MUST use "text": "" (never "delta")
         r_sse = requests.post(
             f"{base}/v1/completions",

@@ -27,7 +27,7 @@ from mlx_paged_moe.paged_experts import (
     prefill_layer_streaming,
     reset_cache_stats,
 )
-from mlx_paged_moe.session import TekkenChatTokenizer
+from mlx_paged_moe.session import TekkenChatTokenizer, _IncrementalChannelDecoder
 
 
 def main() -> None:
@@ -117,29 +117,50 @@ def main() -> None:
             reset_cache_stats(paged)
             t1 = time.perf_counter()
             gen = []
+            decoder = _IncrementalChannelDecoder(tok, start_in_think=False)
+            content_parts: list[str] = []
+            reasoning_parts: list[str] = []
+            decode_steps = 0
+            finish_reason = "length"
             for step in range(max_g):
                 if nxt == tok.eos_id:
+                    finish_reason = "stop"
                     break
                 gen.append(nxt)
+                c_d, r_d = decoder.push(nxt)
+                if c_d:
+                    content_parts.append(c_d)
+                if r_d:
+                    reasoning_parts.append(r_d)
                 if step + 1 < max_g:
                     out = lm(mx.array([[nxt]], dtype=mx.int32), cache=cache, logits_to_keep=1)
+                    decode_steps += 1
                     nxt = int(mx.argmax(out.logits[:, -1, :], axis=-1).item())
             t_dec = time.perf_counter() - t1
             st_dec = aggregate_cache_stats(paged)
-            text = tok.decode(gen)
-            ok = needle in text
+            content_text = "".join(content_parts)
+            reasoning_text = "".join(reasoning_parts)
+            in_content = needle in content_text
+            in_reasoning = needle in reasoning_text
+            ok = in_content and (finish_reason == "stop")
             snap_post = macos_memory_pressure_snapshot()
 
             rec = {
                 "prompt_tokens": len(pids),
                 "attn_chunk_size": acs,
                 "needle_correct": ok,
+                "needle_in_content": in_content,
+                "needle_in_reasoning": in_reasoning,
+                "finish_reason": finish_reason,
                 "prefill_s": round(t_pf, 2),
                 "prefill_tok_s": round(len(pids) / max(t_pf, 1e-4), 1),
                 "prefill_nocache_reads": st_pf["prefill_nocache_reads"],
+                "prefill_l1_evictions": st_pf["evictions"],
                 "prefill_peak_metal_gib": round(pf_peak, 2),
                 "gen_tokens": len(gen),
-                "decode_tok_s": round(len(gen) / max(t_dec, 1e-4), 2),
+                "decode_steps": decode_steps,
+                "decode_s": round(t_dec, 3),
+                "decode_tok_s": round(decode_steps / t_dec, 2) if (decode_steps > 0 and t_dec > 0.0) else 0.0,
                 "decode_l1_hit": st_dec["hit_rate"],
                 "decode_l2_ubc_hit": st_dec["l2_ubc_hit_rate"],
                 "decode_la_hits": st_dec["lookahead_hits"],
@@ -149,6 +170,8 @@ def main() -> None:
                 "governor": gov.to_dict() if gov else None,
                 "pressure_mid": snap_mid,
                 "pressure_post": snap_post,
+                "content": content_text,
+                "reasoning_content": reasoning_text,
             }
             chunk_results[label] = rec
             print(
