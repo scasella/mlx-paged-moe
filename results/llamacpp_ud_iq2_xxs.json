@@ -59,7 +59,10 @@
         "prompt_tok_s": 5.7,
         "compressor_gib": 0.903,
         "wired_gib": 7.533,
-        "pressure_level": 1
+        "pressure_level": 1,
+        "predicted_ms": 93618.78,
+        "prompt_ms": 17712.8,
+        "prompt_tokens": 101
       },
       {
         "item_id": "gsm8k_001",
@@ -71,7 +74,10 @@
         "prompt_tok_s": 3.47,
         "compressor_gib": 1.48,
         "wired_gib": 7.589,
-        "pressure_level": 1
+        "pressure_level": 1,
+        "predicted_ms": 15331.66,
+        "prompt_ms": 17857.89,
+        "prompt_tokens": 62
       },
       {
         "item_id": "gsm8k_002",
@@ -83,7 +89,10 @@
         "prompt_tok_s": 4.51,
         "compressor_gib": 5.187,
         "wired_gib": 7.096,
-        "pressure_level": 1
+        "pressure_level": 1,
+        "predicted_ms": 114033.31,
+        "prompt_ms": 19307.72,
+        "prompt_tokens": 87
       },
       {
         "item_id": "gsm8k_003",
@@ -95,7 +104,10 @@
         "prompt_tok_s": 3.28,
         "compressor_gib": 1.968,
         "wired_gib": 10.976,
-        "pressure_level": 1
+        "pressure_level": 1,
+        "predicted_ms": 92916.92,
+        "prompt_ms": 21313.91,
+        "prompt_tokens": 70
       },
       {
         "item_id": "gsm8k_004",
@@ -107,7 +119,10 @@
         "prompt_tok_s": 6.63,
         "compressor_gib": 3.696,
         "wired_gib": 10.715,
-        "pressure_level": 1
+        "pressure_level": 1,
+        "predicted_ms": 39768.02,
+        "prompt_ms": 21731.38,
+        "prompt_tokens": 144
       },
       {
         "item_id": "gsm8k_005",
@@ -119,7 +134,10 @@
         "prompt_tok_s": 3.65,
         "compressor_gib": 0.877,
         "wired_gib": 7.599,
-        "pressure_level": 1
+        "pressure_level": 1,
+        "predicted_ms": 91933.23,
+        "prompt_ms": 24095.35,
+        "prompt_tokens": 88
       },
       {
         "item_id": "gsm8k_006",
@@ -131,7 +149,10 @@
         "prompt_tok_s": 7.9,
         "compressor_gib": 1.774,
         "wired_gib": 7.212,
-        "pressure_level": 1
+        "pressure_level": 1,
+        "predicted_ms": 13171.1,
+        "prompt_ms": 9494.28,
+        "prompt_tokens": 75
       },
       {
         "item_id": "gsm8k_007",
@@ -143,7 +164,10 @@
         "prompt_tok_s": 6.75,
         "compressor_gib": 1.427,
         "wired_gib": 7.163,
-        "pressure_level": 1
+        "pressure_level": 1,
+        "predicted_ms": 65298.41,
+        "prompt_ms": 14964.17,
+        "prompt_tokens": 101
       },
       {
         "item_id": "gsm8k_008",
@@ -155,7 +179,10 @@
         "prompt_tok_s": 6.56,
         "compressor_gib": 0.91,
         "wired_gib": 7.219,
-        "pressure_level": 1
+        "pressure_level": 1,
+        "predicted_ms": 50714.82,
+        "prompt_ms": 21186.53,
+        "prompt_tokens": 139
       },
       {
         "item_id": "gsm8k_009",
@@ -167,7 +194,10 @@
         "prompt_tok_s": 11.45,
         "compressor_gib": 1.589,
         "wired_gib": 7.208,
-        "pressure_level": 1
+        "pressure_level": 1,
+        "predicted_ms": 22517.6,
+        "prompt_ms": 8125.38,
+        "prompt_tokens": 93
       },
       {
         "item_id": "gsm8k_010",
@@ -179,7 +209,10 @@
         "prompt_tok_s": 9.93,
         "compressor_gib": 1.7,
         "wired_gib": 7.443,
-        "pressure_level": 1
+        "pressure_level": 1,
+        "predicted_ms": 17377.11,
+        "prompt_ms": 9466.53,
+        "prompt_tokens": 94
       },
       {
         "item_id": "gsm8k_011",
@@ -191,7 +224,10 @@
         "prompt_tok_s": 10.31,
         "compressor_gib": 1.952,
         "wired_gib": 7.113,
-        "pressure_level": 1
+        "pressure_level": 1,
+        "predicted_ms": 15654.42,
+        "prompt_ms": 9501.93,
+        "prompt_tokens": 98
       },
       {
         "item_id": "gsm8k_012",
@@ -203,7 +239,10 @@
         "prompt_tok_s": 10.98,
         "compressor_gib": 2.484,
         "wired_gib": 7.382,
-        "pressure_level": 1
+        "pressure_level": 1,
+        "predicted_ms": 34465.21,
+        "prompt_ms": 9286.11,
+        "prompt_tokens": 102
       },
       {
         "item_id": "gsm8k_013",
@@ -215,7 +254,10 @@
         "prompt_tok_s": 9.17,
         "compressor_gib": 2.48,
         "wired_gib": 7.06,
-        "pressure_level": 1
+        "pressure_level": 1,
+        "predicted_ms": 32504.47,
+        "prompt_ms": 10467.64,
+        "prompt_tokens": 96
       },
       {
         "item_id": "gsm8k_014",
@@ -227,7 +269,10 @@
         "prompt_tok_s": 9.01,
         "compressor_gib": 2.616,
         "wired_gib": 7.038,
-        "pressure_level": 1
+        "pressure_level": 1,
+        "predicted_ms": 34129.48,
+        "prompt_ms": 9434.1,
+        "prompt_tokens": 85
       },
       {
         "item_id": "gsm8k_015",
@@ -239,7 +284,10 @@
         "prompt_tok_s": 10.83,
         "compressor_gib": 3.019,
         "wired_gib": 7.505,
-        "pressure_level": 1
+        "pressure_level": 1,
+        "predicted_ms": 33398.49,
+        "prompt_ms": 11630.52,
+        "prompt_tokens": 126
       },
       {
         "item_id": "gsm8k_016",
@@ -251,7 +299,10 @@
         "prompt_tok_s": 7.7,
         "compressor_gib": 2.861,
         "wired_gib": 7.065,
-        "pressure_level": 1
+        "pressure_level": 1,
+        "predicted_ms": 25995.1,
+        "prompt_ms": 11170.35,
+        "prompt_tokens": 86
       },
       {
         "item_id": "gsm8k_017",
@@ -263,7 +314,10 @@
         "prompt_tok_s": 9.05,
         "compressor_gib": 3.003,
         "wired_gib": 7.068,
-        "pressure_level": 1
+        "pressure_level": 1,
+        "predicted_ms": 26830.9,
+        "prompt_ms": 9723.71,
+        "prompt_tokens": 88
       },
       {
         "item_id": "gsm8k_018",
@@ -275,7 +329,10 @@
         "prompt_tok_s": 7.45,
         "compressor_gib": 3.233,
         "wired_gib": 7.321,
-        "pressure_level": 1
+        "pressure_level": 1,
+        "predicted_ms": 23445.24,
+        "prompt_ms": 8452.71,
+        "prompt_tokens": 63
       },
       {
         "item_id": "gsm8k_019",
@@ -287,9 +344,15 @@
         "prompt_tok_s": 9.13,
         "compressor_gib": 3.484,
         "wired_gib": 7.053,
-        "pressure_level": 1
+        "pressure_level": 1,
+        "predicted_ms": 27226.56,
+        "prompt_ms": 11057.49,
+        "prompt_tokens": 101
       }
-    ]
+    ],
+    "total_gen_tokens": 5502,
+    "total_predicted_s": 870.331,
+    "scoring_caveat": "Recorded with v1 scorer before content/reasoning separation and finish_reason logging; 3 passing items (gsm8k_007, gsm8k_008, gsm8k_014) hit the 384-token cap."
   },
   "long_context_think": {
     "ctx_4k_think": {

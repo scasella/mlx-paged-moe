@@ -1,17 +1,17 @@
 """Low-disk streaming repacker for native MXFP4 MoE checkpoints (NemoChonk / Mistral 5).
 
 Converts HuggingFace `consolidated-*.safetensors` into:
-  - `slabs/layer_{bid:02d}.slab` (page-aligned contiguous 3.19 MiB/expert MXFP4 records, 0% expert loss)
-  - `slabs/manifest.json`
+  - `slabs/layer_{bid:02d}.slab` (page-aligned contiguous 3.19 MiB/expert MXFP4 records, native bytes preserved)
+  - `slabs/manifest.json` (written atomically last after full slab + trunk verification)
   - `trunk.safetensors` (quantized dense trunk + embed + lm_head, native BF16 routers/norms)
   - `params.json` + `tekken.json`
 
 Supports two HuggingFace streaming modes:
-  1. Direct HTTP-Range streaming (default for `--repo`): reads each shard's safetensors header
-     via two tiny HTTP Range requests, skips vision/MTP byte ranges completely without downloading
-     them, streams text-only tensors in parallel 48 MiB Range batches, and writes experts directly
-     to `layer_{bid:02d}.slab` via `os.pwrite()` — ZERO raw shard files on disk (peak disk ==
-     final packed size ≈ 49 GiB instead of ~67.5 GiB).
+  1. Direct HTTP-Range streaming (default for `--repo`): pins an immutable commit revision,
+     validates `Content-Range`, `ETag`, and exact byte counts on every chunk, skips vision/MTP
+     byte ranges completely without downloading them, and writes experts directly to
+     `layer_{bid:02d}.slab` via `pwrite_all()`. Avoids storing raw ~54 GiB source shards on disk
+     (peak disk during final trunk merge is ~53.1 GiB; final packed size is ~48.84 GiB).
   2. Shard-by-shard fallback (`http_range=False`): downloads one full shard at a time via
      `hf_hub_download`, packs it, and deletes the raw shard immediately (~+18 GiB peak overhead).
 """
@@ -21,6 +21,7 @@ from __future__ import annotations
 from concurrent.futures import Future, ThreadPoolExecutor
 import fcntl
 import gc
+import hashlib
 import json
 import os
 import re
@@ -33,9 +34,58 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 
-from .slab import DEFAULT_ALIGNMENT, FORMAT_VERSION, ExpertSlabLayout, SlabManifest, _DARWIN_F_NOCACHE
+from .slab import (
+    DEFAULT_ALIGNMENT,
+    FORMAT_VERSION,
+    ExpertSlabLayout,
+    SlabManifest,
+    _DARWIN_F_NOCACHE,
+    pwrite_all,
+)
+
+MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024  # 64 MiB safety ceiling
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$")
+
+
+def _pread_exact(fd: int, size: int, offset: int, label: str) -> bytes:
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = os.pread(fd, size - len(buf), offset + len(buf))
+        if not chunk:
+            raise IOError(f"Unexpected EOF reading {label} at offset {offset + len(buf)} ({len(buf)}/{size})")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _fsync_file_path(path: Path) -> None:
+    fd = os.open(str(path), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "wb") as fh:
+        fh.write(text.encode("utf-8"))
+        fh.flush()
+        os.fsync(fh.fileno())
+    tmp.replace(path)
 
 
 def _raw_bytes_to_mlx(raw: bytes | memoryview, dtype: str, shape: tuple[int, ...], key: str) -> mx.array:
@@ -63,20 +113,30 @@ class _DirectSafetensorsReader:
     """Zero-mmap F_NOCACHE binary safetensors reader supporting BF16, F16, F32, U8, U32 natively."""
 
     def __init__(self, path: Path):
-        self.fd = os.open(str(path), os.O_RDONLY)
-        if sys.platform == "darwin":
-            try:
-                fcntl.fcntl(self.fd, _DARWIN_F_NOCACHE, 1)
-            except OSError:
-                pass
-        hdr_len = struct.unpack("<Q", os.pread(self.fd, 8, 0))[0]
-        self.header: dict[str, Any] = json.loads(os.pread(self.fd, hdr_len, 8).decode("utf-8"))
-        self.data_start = 8 + hdr_len
+        self.path = Path(path)
+        self.fd = os.open(str(self.path), os.O_RDONLY)
+        try:
+            if sys.platform == "darwin":
+                try:
+                    fcntl.fcntl(self.fd, _DARWIN_F_NOCACHE, 1)
+                except OSError:
+                    pass
+            hdr_len = struct.unpack("<Q", _pread_exact(self.fd, 8, 0, f"{self.path} header len"))[0]
+            if hdr_len == 0 or hdr_len > MAX_SAFETENSORS_HEADER_BYTES:
+                raise ValueError(f"Invalid safetensors header size in {self.path}: {hdr_len} bytes")
+            raw_hdr = _pread_exact(self.fd, hdr_len, 8, f"{self.path} header")
+            self.header: dict[str, Any] = json.loads(raw_hdr.decode("utf-8"))
+            self.data_start = 8 + hdr_len
+        except Exception:
+            self.close()
+            raise
 
     def read_bytes(self, key: str) -> bytes:
         meta = self.header[key]
-        start, end = meta["data_offsets"]
-        return os.pread(self.fd, end - start, self.data_start + start)
+        start, end = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
+        if end < start:
+            raise ValueError(f"Invalid tensor offsets for {key}: {start}..{end}")
+        return _pread_exact(self.fd, end - start, self.data_start + start, f"{self.path}:{key}")
 
     def read_mlx(self, key: str) -> mx.array:
         meta = self.header[key]
@@ -95,7 +155,7 @@ class _DirectSafetensorsReader:
 
 
 class _HttpRangeSafetensorsStreamer:
-    """Zero-disk HTTP-Range safetensors reader with range coalescing, parallel workers, and byte-exact resume."""
+    """Verified HTTP-Range safetensors reader with Content-Range, ETag, and byte-length checks."""
 
     def __init__(
         self,
@@ -123,6 +183,8 @@ class _HttpRangeSafetensorsStreamer:
         self._lock = threading.Lock()
         self._resolved_url: str | None = None
         self._resolved_at: float = 0.0
+        self._expected_etag: str | None = None
+        self._expected_total_size: int | None = None
         self._local = threading.local()
         self._sessions: list[Any] = []
 
@@ -145,11 +207,51 @@ class _HttpRangeSafetensorsStreamer:
                 self._sessions.append(sess)
         return sess
 
+    def _record_or_check_identity(self, etag: str | None, total_size: int | None) -> None:
+        with self._lock:
+            if etag:
+                norm_etag = etag.strip()
+                if self._expected_etag is None:
+                    self._expected_etag = norm_etag
+                elif self._expected_etag != norm_etag:
+                    raise ValueError(
+                        f"Remote ETag changed mid-download for {self.origin_url}: "
+                        f"{self._expected_etag!r} -> {norm_etag!r}"
+                    )
+            if total_size is not None:
+                if self._expected_total_size is None:
+                    self._expected_total_size = total_size
+                elif self._expected_total_size != total_size:
+                    raise ValueError(
+                        f"Remote Content-Range total size changed mid-download for {self.origin_url}: "
+                        f"{self._expected_total_size} -> {total_size}"
+                    )
+
+    @staticmethod
+    def _validate_content_range(header_val: str | None, req_start: int, req_end_inclusive: int) -> int | None:
+        if not header_val:
+            raise ValueError(
+                f"Missing Content-Range header on HTTP 206 response for bytes={req_start}-{req_end_inclusive}"
+            )
+        m = _CONTENT_RANGE_RE.match(header_val.strip())
+        if m is None:
+            raise ValueError(f"Malformed Content-Range header: {header_val!r}")
+        resp_start = int(m.group(1))
+        resp_end = int(m.group(2))
+        total_str = m.group(3)
+        if resp_start != req_start or resp_end != req_end_inclusive:
+            raise ValueError(
+                f"Content-Range mismatch: requested bytes={req_start}-{req_end_inclusive}, "
+                f"server returned {header_val!r}"
+            )
+        return int(total_str) if total_str != "*" else None
+
     def _get_active_url(self, *, force_refresh: bool = False) -> tuple[str, dict[str, str]]:
         now = time.monotonic()
         with self._lock:
             if not force_refresh and self._resolved_url is not None and (now - self._resolved_at) < self.url_ttl_s:
-                return self._resolved_url, {}
+                same_host = self._resolved_url.split("/")[2:3] == self.origin_url.split("/")[2:3]
+                return self._resolved_url, (self.auth_headers if same_host else {})
         # Resolve redirects using origin_url + auth headers via a tiny 1-byte streaming Range request
         sess = self._get_session()
         with sess.get(
@@ -160,6 +262,10 @@ class _HttpRangeSafetensorsStreamer:
             stream=True,
         ) as r:
             r.raise_for_status()
+            total_sz = None
+            if r.status_code == 206:
+                total_sz = self._validate_content_range(r.headers.get("Content-Range"), 0, 0)
+            self._record_or_check_identity(r.headers.get("ETag"), total_sz)
             final_url = r.url
         with self._lock:
             self._resolved_url = final_url
@@ -175,34 +281,61 @@ class _HttpRangeSafetensorsStreamer:
         force_refresh = False
         while written < total:
             cur_start = abs_start + written
+            req_end_inc = abs_end - 1
+            expected_rem = total - written
             try:
                 url, extra_hdrs = self._get_active_url(force_refresh=force_refresh)
                 force_refresh = False
                 sess = self._get_session()
-                hdrs = {**extra_hdrs, "Range": f"bytes={cur_start}-{abs_end - 1}"}
+                hdrs = {**extra_hdrs, "Range": f"bytes={cur_start}-{req_end_inc}"}
                 with sess.get(url, headers=hdrs, stream=True, timeout=self.timeout) as resp:
                     if resp.status_code in (401, 403, 410):
                         force_refresh = True
                         raise RuntimeError(f"HTTP {resp.status_code} (presigned URL expired?)")
-                    if resp.status_code != 206:
-                        if resp.status_code == 200 and cur_start == 0:
-                            pass
-                        else:
-                            raise RuntimeError(f"Expected HTTP 206 for Range {cur_start}-{abs_end - 1}, got {resp.status_code}")
+                    if resp.status_code == 206:
+                        total_sz = self._validate_content_range(
+                            resp.headers.get("Content-Range"), cur_start, req_end_inc
+                        )
+                        self._record_or_check_identity(resp.headers.get("ETag"), total_sz)
+                    elif resp.status_code == 200 and cur_start == 0:
+                        # Allow HTTP 200 ONLY when the entire remote object equals the exact requested slice
+                        cl = resp.headers.get("Content-Length")
+                        if cl is not None and int(cl) != expected_rem:
+                            raise ValueError(
+                                f"HTTP 200 Content-Length mismatch for bytes=0-{req_end_inc}: "
+                                f"got {cl}, expected {expected_rem}"
+                            )
+                        self._record_or_check_identity(resp.headers.get("ETag"), int(cl) if cl is not None else None)
+                    else:
+                        raise RuntimeError(
+                            f"Expected HTTP 206 for Range {cur_start}-{req_end_inc}, got {resp.status_code}"
+                        )
+
+                    cl_hdr = resp.headers.get("Content-Length")
+                    if cl_hdr is not None and int(cl_hdr) != expected_rem:
+                        raise ValueError(
+                            f"HTTP Content-Length mismatch for bytes={cur_start}-{req_end_inc}: "
+                            f"got {cl_hdr}, expected {expected_rem}"
+                        )
+
+                    req_received = 0
                     for chunk in resp.iter_content(chunk_size=1024 * 1024):
                         if not chunk:
                             continue
                         n = len(chunk)
-                        rem = total - written
-                        if n > rem:
-                            chunk = chunk[:rem]
-                            n = rem
+                        if req_received + n > expected_rem:
+                            raise ValueError(
+                                f"Oversized HTTP Range payload for bytes={cur_start}-{req_end_inc}: "
+                                f"received {req_received + n} > {expected_rem} bytes"
+                            )
                         target_mv[written : written + n] = chunk
                         written += n
-                        if written >= total:
-                            break
+                        req_received += n
                 if written < total:
                     raise RuntimeError(f"Short HTTP Range read: got {written}/{total} bytes")
+            except ValueError:
+                # Protocol / integrity violations (wrong Content-Range, changed ETag, oversized body) fail fast!
+                raise
             except Exception as exc:
                 attempt += 1
                 if attempt >= self.max_retries:
@@ -221,7 +354,6 @@ class _HttpRangeSafetensorsStreamer:
         buf = bytearray(size)
         mv = memoryview(buf)
         if pool is None or size <= self.subrange_bytes or self.io_workers <= 1:
-            # Sequential subranges (caps each HTTP request to subrange_bytes)
             pos = 0
             while pos < size:
                 step = min(self.subrange_bytes, size - pos)
@@ -249,6 +381,11 @@ class _HttpRangeSafetensorsStreamer:
     def _load_header(self) -> None:
         raw_len = self._fetch_range_bytes(0, 8)
         hdr_len = struct.unpack("<Q", raw_len)[0]
+        if hdr_len == 0 or hdr_len > MAX_SAFETENSORS_HEADER_BYTES:
+            raise ValueError(
+                f"Invalid safetensors header length for {self.origin_url}: {hdr_len} bytes "
+                f"(ceiling={MAX_SAFETENSORS_HEADER_BYTES})"
+            )
         raw_hdr = self._fetch_range_bytes(8, 8 + hdr_len)
         self.header = json.loads(bytes(raw_hdr).decode("utf-8"))
         self.data_start = 8 + hdr_len
@@ -289,14 +426,12 @@ class _HttpRangeSafetensorsStreamer:
             idx = 0
             n = len(batches)
             while idx < n or pending:
-                # Keep up to `io_workers` normal batches in flight; giant single-tensor batches run solo using all workers
                 while idx < n and len(pending) < self.io_workers:
                     b = batches[idx]
                     b_size = b[1] - b[0]
                     if b_size > self.batch_bytes:
                         if pending:
-                            break  # Drain normal batches first to cap peak RAM!
-                        # Run giant batch across the pool immediately
+                            break
                         idx += 1
                         buf = self._fetch_range_bytes(b[0], b[1], pool=pool)
                         yield (b[0], b[1], b[2], buf)
@@ -323,6 +458,7 @@ class _HttpRangeSafetensorsStreamer:
 
     def __exit__(self, *args) -> None:
         self.close()
+
 
 _EXPERT_RE = re.compile(r"^layers\.(\d+)\.experts\.(\d+)\.(w1|w2)\.(weight|weight_scale)$")
 _SKIP_PREFIXES = (
@@ -355,6 +491,31 @@ def _round_fp8_mlx(x: mx.array, scale: mx.array) -> mx.array:
     return (mx.from_fp8(vals, mx.float32) * sc).reshape(x.shape).astype(x.dtype)
 
 
+def _trunk_quant_bits(
+    name: str,
+    shape: tuple[int, ...],
+    *,
+    trunk_bits: int,
+    embed_bits: int,
+    lm_head_bits: int,
+    group_size: int,
+) -> int:
+    if len(shape) != 2 or not name.endswith(".weight"):
+        return 0
+    bits = 0
+    if name == "model.embed_tokens.weight":
+        bits = embed_bits
+    elif name == "lm_head.weight":
+        bits = lm_head_bits
+    elif name.endswith((".gate.weight", ".w_decay.weight", ".w_beta.weight", ".weights_proj.weight")):
+        bits = 0
+    elif ".attention." in name or ".ffn." in name:
+        bits = trunk_bits
+    if bits <= 0 or shape[-1] % group_size != 0:
+        return 0
+    return bits
+
+
 def _quantize_trunk_tensor_mlx(
     name: str,
     val: mx.array,
@@ -365,20 +526,15 @@ def _quantize_trunk_tensor_mlx(
     group_size: int,
 ) -> dict[str, mx.array]:
     """Quantize a single dense trunk / embed / lm_head 2D matrix into MLX affine format."""
-    if val.ndim != 2 or not name.endswith(".weight"):
-        return {name: val}
-
-    bits = 0
-    if name == "model.embed_tokens.weight":
-        bits = embed_bits
-    elif name == "lm_head.weight":
-        bits = lm_head_bits
-    elif name.endswith((".gate.weight", ".w_decay.weight", ".w_beta.weight", ".weights_proj.weight")):
-        bits = 0  # Keep routers and scalar gating projections in native BF16!
-    elif ".attention." in name or ".ffn." in name:
-        bits = trunk_bits
-
-    if bits <= 0 or val.shape[-1] % group_size != 0:
+    bits = _trunk_quant_bits(
+        name,
+        tuple(val.shape),
+        trunk_bits=trunk_bits,
+        embed_bits=embed_bits,
+        lm_head_bits=lm_head_bits,
+        group_size=group_size,
+    )
+    if bits <= 0:
         return {name: val}
 
     wq, scales, biases = mx.quantize(val.astype(mx.bfloat16), group_size=group_size, bits=bits, mode="affine")
@@ -389,6 +545,50 @@ def _quantize_trunk_tensor_mlx(
         f"{prefix}.scales": scales,
         f"{prefix}.biases": biases,
     }
+
+
+def _expected_trunk_shapes(
+    params: dict[str, Any],
+    *,
+    trunk_bits: int,
+    embed_bits: int,
+    lm_head_bits: int,
+    group_size: int,
+) -> dict[str, tuple[int, ...]]:
+    """Derive exact expected trunk safetensors keys and shapes with zero weight materialization."""
+    from mlx.utils import tree_flatten
+    from mlx_vlm.models.mistral5.config import ModelConfig, from_consolidated
+    from mlx_vlm.models.mistral5.language import LanguageModel
+
+    cfg_dict = from_consolidated(params)
+    model_cfg = ModelConfig.from_dict(cfg_dict)
+    lm = LanguageModel(model_cfg.text_config)
+    for layer in lm.layers:
+        ffn = getattr(layer, "ffn", None)
+        if ffn is not None and hasattr(ffn, "experts"):
+            ffn.experts = nn.Module()
+
+    expected: dict[str, tuple[int, ...]] = {}
+    for k, arr in tree_flatten(lm.parameters()):
+        shape = tuple(int(d) for d in arr.shape)
+        bits = _trunk_quant_bits(
+            k,
+            shape,
+            trunk_bits=trunk_bits,
+            embed_bits=embed_bits,
+            lm_head_bits=lm_head_bits,
+            group_size=group_size,
+        )
+        if bits <= 0:
+            expected[k] = shape
+        else:
+            prefix = k[: -len(".weight")]
+            packed_cols = (shape[-1] * bits) // 32
+            groups = shape[-1] // group_size
+            expected[f"{prefix}.weight"] = (shape[0], packed_cols)
+            expected[f"{prefix}.scales"] = (shape[0], groups)
+            expected[f"{prefix}.biases"] = (shape[0], groups)
+    return expected
 
 
 def _map_non_expert_key(raw_key: str, slot_to_block: dict[int, str]) -> str | None:
@@ -430,12 +630,47 @@ def _map_non_expert_key(raw_key: str, slot_to_block: dict[int, str]) -> str | No
     return block + rest
 
 
+def _hash_slab_spans(slab_fds: dict[int, int], spans: list[list[int]]) -> str:
+    """Compute canonical SHA-256 over a shard's written `(bid, file_offset, nbytes)` slab spans."""
+    h = hashlib.sha256()
+    for bid, off, nbytes in sorted((int(x[0]), int(x[1]), int(x[2])) for x in spans):
+        data = _pread_exact(slab_fds[bid], nbytes, off, f"slab[{bid}]@{off}")
+        h.update(struct.pack("<IQQ", bid, off, nbytes))
+        h.update(data)
+    return h.hexdigest()
+
+
+def _build_pack_fingerprint(
+    *,
+    source_id: str,
+    revision: str | None,
+    params_bytes: bytes,
+    index_bytes: bytes,
+    layout: ExpertSlabLayout,
+    trunk_quant: dict[str, Any],
+) -> str:
+    payload = {
+        "format": FORMAT_VERSION,
+        "source_id": source_id,
+        "revision": revision or "",
+        "params_sha256": hashlib.sha256(params_bytes).hexdigest(),
+        "index_sha256": hashlib.sha256(index_bytes).hexdigest(),
+        "stride": layout.record_stride_bytes,
+        "alignment": layout.alignment,
+        "fields": [(f.name, f.dtype, f.shape, f.offset, f.nbytes) for f in layout.fields],
+        "trunk_quant": trunk_quant,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
+
+
 def repack_mistral5_mxfp4(
     *,
     out_dir: Path,
     src_dir: Path | None = None,
     hf_repo: str | None = None,
     base_url: str | None = None,
+    revision: str | None = None,
+    force: bool = False,
     http_range: bool = True,
     http_workers: int = 4,
     http_batch_bytes: int = 48 * 1024 * 1024,
@@ -451,7 +686,7 @@ def repack_mistral5_mxfp4(
 
     Provide exactly one of:
       - `src_dir`: already downloaded local checkpoint directory
-      - `hf_repo`: HuggingFace repo ID (defaults to zero-temp-disk HTTP-Range streaming when
+      - `hf_repo`: HuggingFace repo ID (pins immutable commit SHA; HTTP-Range streaming when
         `http_range=True`, or shard-by-shard `hf_hub_download` fallback when `http_range=False`)
       - `base_url`: direct HTTP(S) base URL serving `params.json`, `tekken.json`, index, and shards
     """
@@ -461,39 +696,74 @@ def repack_mistral5_mxfp4(
 
     out = Path(out_dir)
     slabs_dir = out / "slabs"
-    slabs_dir.mkdir(parents=True, exist_ok=True)
-    tmp_dir = out / "_stream_tmp"
+    manifest_path = slabs_dir / "manifest.json"
     state_path = slabs_dir / "_repack_state.json"
+    trunk_parts_dir = slabs_dir / "_trunk_parts"
+    pending_path = trunk_parts_dir / "_pending_cross_shard.safetensors"
+    tmp_dir = out / "_stream_tmp"
 
-    # 1. Fetch or copy small metadata files (params.json, tekken.json, index.json)
+    # Never mutate slabs while a live completed manifest.json exists!
+    if manifest_path.exists():
+        if not force:
+            raise FileExistsError(
+                f"Completed pack already exists at {out} ({manifest_path}). "
+                "Use a new --out-dir or pass --force to overwrite."
+            )
+        manifest_path.unlink()
+        if state_path.exists():
+            state_path.unlink()
+        if trunk_parts_dir.exists():
+            shutil.rmtree(trunk_parts_dir)
+        trunk_existing = out / "trunk.safetensors"
+        if trunk_existing.exists():
+            trunk_existing.unlink()
+
+    slabs_dir.mkdir(parents=True, exist_ok=True)
+
+    # Pin immutable HF commit SHA upfront so metadata + all shards come from the exact same revision
+    pinned_revision: str | None = revision
+    if hf_repo is not None:
+        from huggingface_hub import HfApi
+
+        info = HfApi().model_info(hf_repo, revision=revision)
+        if not info.sha:
+            raise RuntimeError(f"Could not resolve immutable commit SHA for {hf_repo}@{revision!r}")
+        pinned_revision = str(info.sha)
+
+    # 1. Fetch fresh metadata files into memory/staging so changed sources can never silently reuse stale files
     meta_files = ("params.json", "tekken.json", "consolidated.safetensors.index.json")
+    fetched_meta: dict[str, bytes] = {}
     if base_url is not None:
         import requests
 
         base = base_url.rstrip("/")
         for fn in meta_files:
-            dst = out / fn
-            if not dst.exists():
-                r = requests.get(f"{base}/{fn}", timeout=60)
-                r.raise_for_status()
-                dst.write_bytes(r.content)
+            r = requests.get(f"{base}/{fn}", timeout=60)
+            r.raise_for_status()
+            fetched_meta[fn] = r.content
     elif hf_repo is not None:
         from huggingface_hub import hf_hub_download
 
-        for fn in meta_files:
-            dst = out / fn
-            if not dst.exists():
-                hf_hub_download(hf_repo, fn, local_dir=str(out))
+        meta_stage = slabs_dir / "_meta_stage"
+        meta_stage.mkdir(exist_ok=True)
+        try:
+            for fn in meta_files:
+                local_p = Path(
+                    hf_hub_download(hf_repo, fn, revision=pinned_revision, local_dir=str(meta_stage))
+                )
+                fetched_meta[fn] = local_p.read_bytes()
+        finally:
+            shutil.rmtree(meta_stage, ignore_errors=True)
     else:
         assert src_dir is not None
         for fn in meta_files:
             src_f = Path(src_dir) / fn
-            dst = out / fn
-            if src_f.exists() and not dst.exists():
-                shutil.copy2(src_f, dst)
+            if not src_f.exists():
+                raise FileNotFoundError(f"Required metadata file missing in {src_dir}: {fn}")
+            fetched_meta[fn] = src_f.read_bytes()
 
-    params = json.loads((out / "params.json").read_text())
-    index = json.loads((out / "consolidated.safetensors.index.json").read_text())
+    params = json.loads(fetched_meta["params.json"].decode("utf-8"))
+    index = json.loads(fetched_meta["consolidated.safetensors.index.json"].decode("utf-8"))
     weight_map: dict[str, str] = index["weight_map"]
 
     moe = params["moe"]
@@ -511,6 +781,46 @@ def repack_mistral5_mxfp4(
         ("w2", "weight"): layout.fields[2],
         ("w2", "weight_scale"): layout.fields[3],
     }
+    trunk_quant = {
+        "bits": trunk_bits,
+        "group_size": group_size,
+        "embed_bits": embed_bits,
+        "lm_head_bits": lm_head_bits,
+    }
+    source_id = hf_repo or base_url or str(Path(src_dir).resolve())  # type: ignore[arg-type]
+    pack_fingerprint = _build_pack_fingerprint(
+        source_id=source_id,
+        revision=pinned_revision,
+        params_bytes=fetched_meta["params.json"],
+        index_bytes=fetched_meta["consolidated.safetensors.index.json"],
+        layout=layout,
+        trunk_quant=trunk_quant,
+    )
+
+    # Validate or initialize resumable state against immutable fingerprint
+    if state_path.exists():
+        state = json.loads(state_path.read_text())
+        if state.get("fingerprint") != pack_fingerprint:
+            if not force:
+                raise ValueError(
+                    f"Existing incomplete pack state in {state_path} does not match current source/revision/config "
+                    "(fingerprint mismatch). Use a clean --out-dir or pass --force."
+                )
+            state = {"version": 2, "fingerprint": pack_fingerprint, "shards": {}}
+            if trunk_parts_dir.exists():
+                shutil.rmtree(trunk_parts_dir)
+    else:
+        state = {"version": 2, "fingerprint": pack_fingerprint, "shards": {}}
+
+    # Write verified metadata files atomically
+    for fn, content in fetched_meta.items():
+        dst = out / fn
+        tmp_m = dst.with_suffix(dst.suffix + ".tmp")
+        with open(tmp_m, "wb") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        tmp_m.replace(dst)
 
     blocks = _parse_hybrid_blocks(params["hybrid_layer_pattern"])
     slot_to_block: dict[int, str] = {}
@@ -536,46 +846,165 @@ def repack_mistral5_mxfp4(
             continue
         shard_to_keys.setdefault(sh, []).append(k)
 
-    # Load resumable state
-    state = json.loads(state_path.read_text()) if state_path.exists() else {"completed_shards": []}
-    completed: set[str] = set(state["completed_shards"])
-
-    # Open all layer slab files with F_NOCACHE so 45 GiB of slab writes don't pollute macOS RAM cache
+    # Open all layer slab files with F_NOCACHE; track pre-existing sizes BEFORE extending so truncated slabs are detected!
     layer_files: dict[str, str] = {}
     slab_fds: dict[int, int] = {}
     expected_slab_bytes = num_experts * layout.record_stride_bytes
+    slab_size_valid: dict[int, bool] = {}
     for bid in moe_block_indices:
         fname = f"layer_{bid:02d}.slab"
         layer_files[str(bid)] = fname
         fpath = slabs_dir / fname
+        existed = fpath.exists()
+        prev_size = fpath.stat().st_size if existed else 0
+        slab_size_valid[bid] = existed and (prev_size == expected_slab_bytes)
         fd = os.open(str(fpath), os.O_RDWR | os.O_CREAT, 0o644)
         if sys.platform == "darwin":
             try:
                 fcntl.fcntl(fd, _DARWIN_F_NOCACHE, 1)
             except OSError:
                 pass
-        st_size = os.fstat(fd).st_size
-        if st_size < expected_slab_bytes:
+        if prev_size != expected_slab_bytes:
             os.ftruncate(fd, expected_slab_bytes)
         slab_fds[bid] = fd
 
-    trunk_parts_dir = slabs_dir / "_trunk_parts"
     trunk_parts_dir.mkdir(exist_ok=True)
     t_total = time.perf_counter()
     use_http_range = (base_url is not None) or (hf_repo is not None and http_range)
 
+    # Track written expert fields across ALL shards to guarantee 100% expert coverage
+    written_expert_fields: set[tuple[int, int, str]] = set()
+    # Cross-shard dense tensors (weights awaiting qscale_weight, orphan qscales, or partial GDP projections)
+    pending_dense: dict[str, mx.array] = {}
+    shards_state: dict[str, Any] = dict(state.get("shards") or {})
+
+    # Verify any previously completed shards strictly against on-disk slab bytes + part hash!
+    verified_completed: set[str] = set()
+    sorted_shards = sorted(shard_to_keys)
+    # Only allow prefix skipping if pending cross-shard state is consistent
+    prefix_intact = True
+    for sh_idx, sh_name in enumerate(sorted_shards):
+        rec = shards_state.get(sh_name)
+        part_path = trunk_parts_dir / f"part_{sh_idx:03d}.safetensors"
+        if not prefix_intact or not isinstance(rec, dict) or not part_path.exists():
+            prefix_intact = False
+            continue
+        spans = rec.get("slab_spans") or []
+        touched_bids = {int(sp[0]) for sp in spans}
+        try:
+            if any(not slab_size_valid.get(b, False) for b in touched_bids):
+                raise ValueError("slab size invalid before resume")
+            if _sha256_file(part_path) != rec.get("part_sha256"):
+                raise ValueError("trunk part checksum mismatch")
+            if _hash_slab_spans(slab_fds, spans) != rec.get("slab_sha256"):
+                raise ValueError("slab byte checksum mismatch")
+            verified_completed.add(sh_name)
+            for bid_f, eid_f, fname_f in rec.get("expert_fields") or []:
+                written_expert_fields.add((int(bid_f), int(eid_f), str(fname_f)))
+        except Exception as exc:
+            print(
+                f"[repack] Resume integrity check failed for shard {sh_name} ({exc}); will re-pack from shard {sh_idx + 1}.",
+                flush=True,
+            )
+            prefix_intact = False
+
+    if verified_completed and pending_path.exists():
+        # Load pending cross-shard tensors saved after the last verified shard (if all verified shards are contiguous)
+        loaded_pend = mx.load(str(pending_path))
+        for pk, pv in loaded_pend.items():
+            if pk != "_empty":
+                pending_dense[pk] = pv
+    elif not verified_completed and pending_path.exists():
+        pending_path.unlink()
+
+    # Only weights whose qscale_weight is still pending (in unverified shards or pending_dense) await FP8 scaling
+    weights_needing_qscale: set[str] = {
+        k[: -len("qscale_weight")] + "weight"
+        for sh_n, sh_keys in shard_to_keys.items()
+        if sh_n not in verified_completed
+        for k in sh_keys
+        if k.endswith(".qscale_weight")
+    }
+    for pk in pending_dense:
+        if pk.endswith(".qscale_weight"):
+            weights_needing_qscale.add(pk[: -len("qscale_weight")] + "weight")
+
+    def _emit_ready_dense(
+        raw_dense: dict[str, mx.array],
+        packed_part: dict[str, mx.array],
+    ) -> None:
+        # 1. Apply any FP8 block scales whose matching weight is now available
+        for qk in [k for k in list(raw_dense.keys()) if k.endswith(".qscale_weight")]:
+            wk = qk[: -len("qscale_weight")] + "weight"
+            if wk in raw_dense:
+                raw_dense[wk] = _round_fp8_mlx(raw_dense[wk], raw_dense.pop(qk))
+                weights_needing_qscale.discard(wk)
+
+        # 2. Fuse GDP qkv.weight & conv.weight once all 3 projections are present AND FP8-scaled
+        for raw_i, (_bid, blk_pref) in gdp_block_raw_slots.items():
+            src_p = f"layers.{raw_i}.attention."
+            qkv_keys = [f"{src_p}w{p}.weight" for p in "qkv"]
+            if all(k in raw_dense and k not in weights_needing_qscale for k in qkv_keys):
+                qkv_w = mx.concatenate([raw_dense.pop(k) for k in qkv_keys], axis=0)
+                packed_part.update(
+                    _quantize_trunk_tensor_mlx(
+                        f"{blk_pref}attention.qkv.weight",
+                        qkv_w,
+                        trunk_bits=trunk_bits,
+                        embed_bits=embed_bits,
+                        lm_head_bits=lm_head_bits,
+                        group_size=group_size,
+                    )
+                )
+            conv_keys = [f"{src_p}{p}_conv1d.weight" for p in "qkv"]
+            if all(k in raw_dense and k not in weights_needing_qscale for k in conv_keys):
+                conv_w = mx.concatenate([raw_dense.pop(k) for k in conv_keys], axis=0)[..., None]
+                packed_part[f"{blk_pref}attention.conv.weight"] = conv_w
+
+        # 3. Hold back any weight still awaiting qscale_weight or GDP fusion siblings
+        gdp_hold: set[str] = set()
+        for raw_i in gdp_block_raw_slots:
+            src_p = f"layers.{raw_i}.attention."
+            for p in "qkv":
+                gdp_hold.add(f"{src_p}w{p}.weight")
+                gdp_hold.add(f"{src_p}{p}_conv1d.weight")
+
+        for raw_k in list(raw_dense.keys()):
+            if raw_k.endswith(".qscale_weight") or raw_k in weights_needing_qscale or raw_k in gdp_hold:
+                continue
+            val = raw_dense.pop(raw_k)
+            mapped = _map_non_expert_key(raw_k, slot_to_block)
+            if mapped is None:
+                continue
+            packed_part.update(
+                _quantize_trunk_tensor_mlx(
+                    mapped,
+                    val,
+                    trunk_bits=trunk_bits,
+                    embed_bits=embed_bits,
+                    lm_head_bits=lm_head_bits,
+                    group_size=group_size,
+                )
+            )
+
     try:
-        for sh_idx, sh_name in enumerate(sorted(shard_to_keys)):
+        for sh_idx, sh_name in enumerate(sorted_shards):
             part_path = trunk_parts_dir / f"part_{sh_idx:03d}.safetensors"
-            if sh_name in completed and part_path.exists():
-                print(f"[repack] Skipping already completed shard {sh_idx + 1}/{len(shard_to_keys)}: {sh_name}", flush=True)
+            if sh_name in verified_completed:
+                print(
+                    f"[repack] Skipping verified completed shard {sh_idx + 1}/{len(sorted_shards)}: {sh_name}",
+                    flush=True,
+                )
                 continue
 
             t0 = time.perf_counter()
             keys = shard_to_keys[sh_name]
-            qscale_keys = {k for k in keys if k.endswith(".qscale_weight")}
-            raw_dense: dict[str, mx.array] = {}
+            raw_dense: dict[str, mx.array] = dict(pending_dense)
+            pending_dense.clear()
             n_exp_tensors = 0
+            shard_spans: list[list[int]] = []
+            shard_expert_fields: list[list[Any]] = []
+            touched_bids: set[int] = set()
 
             if use_http_range:
                 if base_url is not None:
@@ -586,7 +1015,7 @@ def repack_mistral5_mxfp4(
                     from huggingface_hub import hf_hub_url
                     from huggingface_hub.utils import build_hf_headers
 
-                    shard_url = hf_hub_url(hf_repo, sh_name)
+                    shard_url = hf_hub_url(hf_repo, sh_name, revision=pinned_revision)
                     auth_headers = build_hf_headers()
 
                 with _HttpRangeSafetensorsStreamer(
@@ -599,7 +1028,7 @@ def repack_mistral5_mxfp4(
                     planned = streamer.plan_batches(keys)
                     planned_bytes = sum(e - s for s, e, _ in planned)
                     print(
-                        f"[repack] Streaming shard {sh_idx + 1}/{len(shard_to_keys)} ({sh_name}) via HTTP Range: "
+                        f"[repack] Streaming shard {sh_idx + 1}/{len(sorted_shards)} ({sh_name}) via HTTP Range: "
                         f"{planned_bytes / (1 << 30):.2f} GiB across {len(planned)} batches ({http_workers} workers)...",
                         flush=True,
                     )
@@ -617,10 +1046,17 @@ def repack_mistral5_mxfp4(
                                 proj = m.group(3)
                                 kind = m.group(4)
                                 bid = raw_moe_slot_to_bid[raw_slot]
+                                if exp_id < 0 or exp_id >= num_experts:
+                                    raise ValueError(f"{k}: expert_id {exp_id} out of range [0, {num_experts})")
                                 field = field_by_src[(proj, kind)]
                                 if (rel_e - rel_s) != field.nbytes:
                                     raise ValueError(f"{k}: byte mismatch {rel_e - rel_s} != {field.nbytes}")
-                                os.pwrite(slab_fds[bid], mv[rel_s:rel_e], exp_id * layout.record_stride_bytes + field.offset)
+                                file_off = exp_id * layout.record_stride_bytes + field.offset
+                                pwrite_all(slab_fds[bid], mv[rel_s:rel_e], file_off)
+                                touched_bids.add(bid)
+                                shard_spans.append([bid, file_off, field.nbytes])
+                                shard_expert_fields.append([bid, exp_id, field.name])
+                                written_expert_fields.add((bid, exp_id, field.name))
                                 n_exp_tensors += 1
                             else:
                                 meta = streamer.header[k]
@@ -633,7 +1069,7 @@ def repack_mistral5_mxfp4(
                             mib_s = (bytes_done / (1 << 20)) / elapsed
                             pct = 100.0 * bytes_done / max(planned_bytes, 1)
                             print(
-                                f"[repack]   shard {sh_idx + 1}/{len(shard_to_keys)}: "
+                                f"[repack]   shard {sh_idx + 1}/{len(sorted_shards)}: "
                                 f"{bytes_done / (1 << 30):.2f}/{planned_bytes / (1 << 30):.2f} GiB ({pct:.1f}%) "
                                 f"| {mib_s:.1f} MiB/s | {n_exp_tensors} expert tensors",
                                 flush=True,
@@ -646,7 +1082,7 @@ def repack_mistral5_mxfp4(
 
                     tmp_dir.mkdir(parents=True, exist_ok=True)
                     print(
-                        f"[repack] Downloading shard {sh_idx + 1}/{len(shard_to_keys)}: {sh_name}...",
+                        f"[repack] Downloading shard {sh_idx + 1}/{len(sorted_shards)}: {sh_name}...",
                         flush=True,
                     )
                     os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
@@ -654,6 +1090,7 @@ def repack_mistral5_mxfp4(
                         hf_hub_download(
                             hf_repo,
                             sh_name,
+                            revision=pinned_revision,
                             local_dir=str(tmp_dir),
                             cache_dir=str(tmp_dir / "_hf_cache"),
                         )
@@ -662,7 +1099,6 @@ def repack_mistral5_mxfp4(
                     assert src_dir is not None
                     sh_path = Path(src_dir) / sh_name
 
-                # Single zero-mmap F_NOCACHE pass: stream experts directly via pwrite, load dense via read_mlx
                 with _DirectSafetensorsReader(sh_path) as sr:
                     for k in keys:
                         m = _EXPERT_RE.match(k)
@@ -672,113 +1108,150 @@ def repack_mistral5_mxfp4(
                             proj = m.group(3)
                             kind = m.group(4)
                             bid = raw_moe_slot_to_bid[raw_slot]
+                            if exp_id < 0 or exp_id >= num_experts:
+                                raise ValueError(f"{k}: expert_id {exp_id} out of range [0, {num_experts})")
                             field = field_by_src[(proj, kind)]
                             raw_bytes = sr.read_bytes(k)
                             if len(raw_bytes) != field.nbytes:
                                 raise ValueError(f"{k}: byte mismatch {len(raw_bytes)} != {field.nbytes}")
-                            os.pwrite(slab_fds[bid], raw_bytes, exp_id * layout.record_stride_bytes + field.offset)
+                            file_off = exp_id * layout.record_stride_bytes + field.offset
+                            pwrite_all(slab_fds[bid], raw_bytes, file_off)
+                            touched_bids.add(bid)
+                            shard_spans.append([bid, file_off, field.nbytes])
+                            shard_expert_fields.append([bid, exp_id, field.name])
+                            written_expert_fields.add((bid, exp_id, field.name))
                             n_exp_tensors += 1
                         else:
                             raw_dense[k] = sr.read_mlx(k)
 
-            # Apply FP8 block scales matching mlx_vlm/models/mistral5/weights.py:apply_scales
-            for qk in qscale_keys:
-                wk = qk[: -len("qscale_weight")] + "weight"
-                if wk in raw_dense:
-                    raw_dense[wk] = _round_fp8_mlx(raw_dense[wk], raw_dense.pop(qk))
-                else:
-                    raw_dense.pop(qk, None)
-
-            # Fuse GDP qkv.weight & conv.weight per layer when present in this shard
             packed_part: dict[str, mx.array] = {}
-            for raw_i, (_bid, blk_pref) in gdp_block_raw_slots.items():
-                src_p = f"layers.{raw_i}.attention."
-                if f"{src_p}wq.weight" in raw_dense:
-                    qkv_w = mx.concatenate([raw_dense.pop(f"{src_p}w{p}.weight") for p in "qkv"], axis=0)
-                    packed_part.update(
-                        _quantize_trunk_tensor_mlx(
-                            f"{blk_pref}attention.qkv.weight",
-                            qkv_w,
-                            trunk_bits=trunk_bits,
-                            embed_bits=embed_bits,
-                            lm_head_bits=lm_head_bits,
-                            group_size=group_size,
-                        )
-                    )
-                if f"{src_p}q_conv1d.weight" in raw_dense:
-                    conv_w = mx.concatenate([raw_dense.pop(f"{src_p}{p}_conv1d.weight") for p in "qkv"], axis=0)[..., None]
-                    packed_part[f"{blk_pref}attention.conv.weight"] = conv_w
+            _emit_ready_dense(raw_dense, packed_part)
+            # Carry forward any cross-shard unresolved weights/qscales/GDP pieces
+            pending_dense = raw_dense
 
-            for raw_k, val in list(raw_dense.items()):
-                mapped = _map_non_expert_key(raw_k, slot_to_block)
-                if mapped is None:
-                    continue
-                packed_part.update(
-                    _quantize_trunk_tensor_mlx(
-                        mapped,
-                        val,
-                        trunk_bits=trunk_bits,
-                        embed_bits=embed_bits,
-                        lm_head_bits=lm_head_bits,
-                        group_size=group_size,
-                    )
-                )
-
+            part_tmp = part_path.with_name(f"{part_path.stem}_tmp.safetensors")
             if packed_part:
-                mx.save_safetensors(str(part_path), packed_part)
+                mx.save_safetensors(str(part_tmp), packed_part)
             else:
-                mx.save_safetensors(str(part_path), {"_empty": mx.zeros((1,), dtype=mx.uint8)})
+                mx.save_safetensors(str(part_tmp), {"_empty": mx.zeros((1,), dtype=mx.uint8)})
+            _fsync_file_path(part_tmp)
+            part_tmp.replace(part_path)
 
-            del raw_dense, packed_part
+            if pending_dense:
+                pend_tmp = pending_path.with_name(f"{pending_path.stem}_tmp.safetensors")
+                mx.save_safetensors(str(pend_tmp), pending_dense)
+                _fsync_file_path(pend_tmp)
+                pend_tmp.replace(pending_path)
+            elif pending_path.exists():
+                pending_path.unlink()
+
+            # Durable fsync of touched slabs BEFORE computing checksum and committing resumable state
+            for bid in sorted(touched_bids):
+                os.fsync(slab_fds[bid])
+                slab_size_valid[bid] = True
+
+            shard_slab_sha = _hash_slab_spans(slab_fds, shard_spans)
+            part_sha = _sha256_file(part_path)
+
+            del packed_part
             gc.collect()
 
             if hf_repo is not None and not use_http_range and delete_shards_after_pack and tmp_dir.exists():
                 shutil.rmtree(tmp_dir)
 
-            completed.add(sh_name)
-            state_path.write_text(json.dumps({"completed_shards": sorted(completed)}, indent=2))
+            shards_state[sh_name] = {
+                "part_sha256": part_sha,
+                "slab_sha256": shard_slab_sha,
+                "slab_spans": shard_spans,
+                "expert_fields": shard_expert_fields,
+            }
+            _atomic_write_text(
+                state_path,
+                json.dumps({"version": 2, "fingerprint": pack_fingerprint, "shards": shards_state}, indent=2),
+            )
             dt = time.perf_counter() - t0
             print(
-                f"[repack] Packed shard {sh_idx + 1}/{len(shard_to_keys)} ({sh_name}): "
+                f"[repack] Packed shard {sh_idx + 1}/{len(sorted_shards)} ({sh_name}): "
                 f"{n_exp_tensors} expert tensors written in {dt:.1f}s",
                 flush=True,
             )
 
-        # Merge tiny quantized trunk parts into one final `trunk.safetensors`
+        # Verify zero unresolved cross-shard dense dependencies remain
+        if pending_dense:
+            raise ValueError(
+                f"Unresolved cross-shard dense weights or orphan qscale_weight keys after all shards: "
+                f"{sorted(pending_dense.keys())[:10]}"
+            )
+
+        # Verify 100% expert tensor coverage across every MoE layer, expert, and field!
+        expected_expert_fields = {
+            (bid, exp_id, field.name)
+            for bid in moe_block_indices
+            for exp_id in range(num_experts)
+            for field in layout.fields
+        }
+        missing_expert_fields = sorted(expected_expert_fields - written_expert_fields)
+        if missing_expert_fields:
+            raise ValueError(
+                f"Incomplete MXFP4 expert pack: missing {len(missing_expert_fields)} of "
+                f"{len(expected_expert_fields)} required expert tensors (first 5: {missing_expert_fields[:5]})"
+            )
+
+        # Merge quantized trunk parts and strictly validate every expected trunk key & shape
         merged_trunk: dict[str, mx.array] = {}
         for part_p in sorted(trunk_parts_dir.glob("part_*.safetensors")):
             part_d = mx.load(str(part_p))
             for k, v in part_d.items():
                 if k != "_empty":
                     merged_trunk[k] = v
+
+        expected_trunk = _expected_trunk_shapes(
+            params,
+            trunk_bits=trunk_bits,
+            embed_bits=embed_bits,
+            lm_head_bits=lm_head_bits,
+            group_size=group_size,
+        )
+        missing_trunk = sorted(set(expected_trunk.keys()) - set(merged_trunk.keys()))
+        extra_trunk = sorted(set(merged_trunk.keys()) - set(expected_trunk.keys()))
+        if missing_trunk or extra_trunk:
+            raise ValueError(
+                f"Incomplete or mismatched trunk weights: missing={len(missing_trunk)} ({missing_trunk[:5]}), "
+                f"extra={len(extra_trunk)} ({extra_trunk[:5]})"
+            )
+        for k, exp_shape in expected_trunk.items():
+            got_shape = tuple(int(d) for d in merged_trunk[k].shape)
+            if got_shape != exp_shape:
+                raise ValueError(f"Trunk tensor shape mismatch for {k}: got {got_shape}, expected {exp_shape}")
+
+        # Durable fsync of all slabs before publishing trunk.safetensors & manifest.json
+        for bid, fd in slab_fds.items():
+            if os.fstat(fd).st_size != expected_slab_bytes:
+                raise IOError(f"Slab layer_{bid:02d}.slab size mismatch before commit")
+            os.fsync(fd)
+
         trunk_tmp = out / "trunk_tmp.safetensors"
         mx.save_safetensors(str(trunk_tmp), merged_trunk)
+        _fsync_file_path(trunk_tmp)
         trunk_tmp.replace(out / "trunk.safetensors")
         shutil.rmtree(trunk_parts_dir)
     finally:
         for fd in slab_fds.values():
-            try:
-                os.fsync(fd)
-            except OSError:
-                pass
             os.close(fd)
 
+    src_label = f"{hf_repo}@{pinned_revision}" if (hf_repo and pinned_revision) else (hf_repo or base_url or str(src_dir))
     manifest = SlabManifest(
         format=FORMAT_VERSION,
-        source_repo=hf_repo or base_url or str(src_dir),
+        source_repo=src_label,
         num_moe_layers=len(moe_block_indices),
         moe_block_indices=moe_block_indices,
         num_experts=num_experts,
         layout=layout,
         layers=layer_files,
-        trunk_quant={
-            "bits": trunk_bits,
-            "group_size": group_size,
-            "embed_bits": embed_bits,
-            "lm_head_bits": lm_head_bits,
-        },
+        trunk_quant=trunk_quant,
     )
-    manifest.save(slabs_dir / "manifest.json")
+    manifest.save(manifest_path)
+    _fsync_file_path(manifest_path)
     if state_path.exists():
         state_path.unlink()
 

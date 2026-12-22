@@ -3,8 +3,8 @@
 
 Creates ONE real-scale NemoChonk-Nano MoE block (dim=3072, GDP 24x128/64x3, shared_experts 4096,
 512 native-MXFP4 experts = 1.59375 GiB aligned slab on real NVMe SSD), benchmarks decode latency
-with and without `shortcut_moe_pos1` router-ahead async prefetch across measured miss rates
-(0%, 4% in-domain, 10.8% OOD GSM8K, 20% heavy OOD), and deletes the temporary slab afterward.
+with and without `shortcut_moe_pos1` router-ahead async prefetch across controlled miss counts
+(0, 1, 2, and 3 cold experts/token = 0%, 10%, 20%, and 30% miss rates), and deletes the temporary slab afterward.
 """
 
 from __future__ import annotations

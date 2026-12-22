@@ -148,15 +148,12 @@ class PagedMXFP4Experts(nn.Module):
                 tok_by_e[e].append(t)
                 slot_by_e[e].append(k)
 
-        cached_e: list[int] = []
-        cold_e: list[int] = []
-        for e in tok_by_e:
-            if e in self.cache:
-                cached_e.append(e)
-            else:
-                cold_e.append(e)
-        # Sequential ascending expert_id order maximizes NVMe bandwidth on single-pass prefill
-        cold_e.sort()
+        # Canonical ascending expert-ID order decouples numerical reduction order from L1 cache
+        # residency (guaranteeing 100% cache-independent logits & greedy outputs) while keeping
+        # cold NVMe reads strictly sequential in ascending slab offset order.
+        all_e = sorted(tok_by_e.keys())
+        cold_e = [e for e in all_e if e not in self.cache]
+        cold_set = set(cold_e)
 
         out = mx.zeros((n_tok, d), dtype=mx.float32)
         eval_chunk = 16 if n_tok >= 1024 else self.prefill_eval_chunk
@@ -169,16 +166,6 @@ class PagedMXFP4Experts(nn.Module):
             we = w_flat[t_idx, k_idx][:, None]
             return out_acc.at[t_idx].add(ye * we)
 
-        # 1. L1-cached experts first (zero SSD I/O, touch SLRU without polluting)
-        for i, e in enumerate(cached_e):
-            tup = self.cache.get(e, admit=True)
-            out = _accumulate(e, tup, out)
-            if (i + 1) % eval_chunk == 0:
-                mx.eval(out)
-
-        # 2. Cold experts streamed via isolated F_NOCACHE prefill_fd (zero L2 UBC eviction!)
-        #    When prompt is long (>= 128 tokens) and L1 SLRU is already full, bypass L1 admission
-        #    (`admit=False`) so a 4k-16k prefill scan never evicts warm decode experts!
         win = max(1, self.prefill_prefetch_window)
         pending: dict[int, Future[Any]] = {}
         use_isolated = isolate_prefill and n_tok >= 32
@@ -191,8 +178,8 @@ class PagedMXFP4Experts(nn.Module):
                 pending.update(self.store.prefetch_decoded(self.block_idx, init_slice, self._decode))
         next_pf = win
 
-        for i, e in enumerate(cold_e):
-            if self.prefetch_enabled and next_pf < len(cold_e):
+        for i, e in enumerate(all_e):
+            if e in cold_set and self.prefetch_enabled and next_pf < len(cold_e):
                 nxt_e = cold_e[next_pf]
                 self.cache.stats.prefetch_submitted += 1
                 if use_isolated:
@@ -201,32 +188,35 @@ class PagedMXFP4Experts(nn.Module):
                     pending.update(self.store.prefetch_decoded(self.block_idx, [nxt_e], self._decode))
                 next_pf += 1
 
-            # Long prefills (>= 128 tokens) stream experts in ascending ID order (0..511);
-            # admitting low-ID cold stragglers during prefill wastes up to ~4 GiB of wired Metal
-            # at peak activation memory and pollutes L1 with non-hot experts.
-            if n_tok >= 128:
-                admit = False
+            if e in self.cache:
+                tup = self.cache.get(e, admit=True)
             else:
-                admit = (len(tok_by_e[e]) >= 2) or (len(self.cache) < self.cache.capacity)
-
-            if use_isolated and not pending:
-                # Synchronous isolated prefill read when prefetch is disabled
-                t0_sync = time.perf_counter()
-                tup = self._reader.read_mlx_prefill(e)
-                self.cache.stats.misses += 1
-                self.cache.stats.prefill_nocache_reads += 1
-                self.cache.stats.io_wait_seconds += time.perf_counter() - t0_sync
-                if admit:
-                    self.cache._insert_probation(e, tup)
+                # Long prefills (>= 128 tokens) stream experts in ascending ID order (0..511);
+                # admitting low-ID cold stragglers during prefill wastes up to ~4 GiB of wired Metal
+                # at peak activation memory and pollutes L1 with non-hot experts.
+                if n_tok >= 128:
+                    admit = False
                 else:
-                    self.cache.stats.bypass_reads += 1
-            else:
-                tup = self.cache.get(
-                    e,
-                    prefetched_decoded=pending if pending else None,
-                    prefill_isolated=use_isolated,
-                    admit=admit,
-                )
+                    admit = (len(tok_by_e[e]) >= 2) or (len(self.cache) < self.cache.capacity)
+
+                if use_isolated and e not in pending:
+                    # Synchronous isolated prefill read when prefetch is disabled (or evicted mid-batch)
+                    t0_sync = time.perf_counter()
+                    tup = self._reader.read_mlx_prefill(e)
+                    self.cache.stats.misses += 1
+                    self.cache.stats.prefill_nocache_reads += 1
+                    self.cache.stats.io_wait_seconds += time.perf_counter() - t0_sync
+                    if admit:
+                        self.cache._insert_probation(e, tup)
+                    else:
+                        self.cache.stats.bypass_reads += 1
+                else:
+                    tup = self.cache.get(
+                        e,
+                        prefetched_decoded=pending if e in pending else None,
+                        prefill_isolated=use_isolated,
+                        admit=admit,
+                    )
             pending.pop(e, None)
             out = _accumulate(e, tup, out)
             if (i + 1) % eval_chunk == 0:
@@ -595,65 +585,92 @@ def load_paged_mistral5(
 ) -> tuple[Any, SlabStore, list[PagedMXFP4Experts]]:
     """Load a packed NemoChonk/Mistral 5 text model onto Apple Silicon Metal with dynamic SLRU paging."""
     import json
+    from mlx.utils import tree_flatten
     from mlx_vlm.models.mistral5.config import ModelConfig, from_consolidated
     from mlx_vlm.models.mistral5.language import LanguageModel
 
     root = Path(packed_dir)
+    trunk_path = root / "trunk.safetensors"
+    if not trunk_path.exists():
+        raise FileNotFoundError(f"Missing trunk weights file: {trunk_path}")
+
     params = json.loads((root / "params.json").read_text())
     cfg_dict = from_consolidated(params)
     model_cfg = ModelConfig.from_dict(cfg_dict)
     text_cfg = model_cfg.text_config
 
     store = SlabStore(root / "slabs", nocache=nocache, io_workers=io_workers)
-    lm = LanguageModel(text_cfg)
+    try:
+        lm = LanguageModel(text_cfg)
 
-    # Quantize dense trunk / embed / lm_head structure to match trunk.safetensors before loading weights
-    tq = store.manifest.trunk_quant or {}
-    trunk_bits = int(tq.get("bits", 0))
-    group_size = int(tq.get("group_size", 64))
-    embed_bits = int(tq.get("embed_bits", 0))
-    lm_head_bits = int(tq.get("lm_head_bits", 0))
+        # Quantize dense trunk / embed / lm_head structure to match trunk.safetensors before loading weights
+        tq = store.manifest.trunk_quant or {}
+        trunk_bits = int(tq.get("bits", 0))
+        group_size = int(tq.get("group_size", 64))
+        embed_bits = int(tq.get("embed_bits", 0))
+        lm_head_bits = int(tq.get("lm_head_bits", 0))
 
-    # Replace experts with lightweight paged stubs BEFORE loading trunk weights (zero 54 GiB allocation!)
-    # Estimate trunk bytes from file size for auto-sizing slots
-    trunk_path = root / "trunk.safetensors"
-    trunk_bytes = trunk_path.stat().st_size if trunk_path.exists() else int(3.5 * (1 << 30))
+        # Replace experts with lightweight paged stubs BEFORE loading trunk weights (zero 54 GiB allocation!)
+        trunk_bytes = trunk_path.stat().st_size
 
-    max_ws = int(max_vram_gib * (1 << 30)) if max_vram_gib is not None else None
-    paged = attach_paged_experts(
-        lm,
-        store,
-        slots_per_layer=slots_per_layer,
-        trunk_bytes=trunk_bytes,
-        max_working_set_bytes=max_ws,
-        policy=policy,
-        protected_fraction=protected_fraction,
-        prefetch_enabled=prefetch_enabled,
-        cross_layer_lookahead=cross_layer_lookahead,
-        pressure_governor=pressure_governor,
-    )
+        max_ws = int(max_vram_gib * (1 << 30)) if max_vram_gib is not None else None
+        paged = attach_paged_experts(
+            lm,
+            store,
+            slots_per_layer=slots_per_layer,
+            trunk_bytes=trunk_bytes,
+            max_working_set_bytes=max_ws,
+            policy=policy,
+            protected_fraction=protected_fraction,
+            prefetch_enabled=prefetch_enabled,
+            cross_layer_lookahead=cross_layer_lookahead,
+            pressure_governor=pressure_governor,
+        )
+        attached_bids = [p.block_idx for p in paged]
+        if sorted(attached_bids) != sorted(store.manifest.moe_block_indices):
+            raise ValueError(
+                f"Attached MoE blocks {sorted(attached_bids)} != manifest moe_block_indices "
+                f"{sorted(store.manifest.moe_block_indices)}"
+            )
 
-    # Apply matching MLX quantization layout to dense linear/embedding modules before load_weights
-    if trunk_bits > 0 or embed_bits > 0 or lm_head_bits > 0:
-        def _pred(path: str, module: nn.Module):
-            if isinstance(module, nn.Embedding):
-                return {"bits": embed_bits, "group_size": group_size} if embed_bits > 0 else False
-            if path == "lm_head":
-                return {"bits": lm_head_bits, "group_size": group_size} if lm_head_bits > 0 else False
-            if isinstance(module, nn.Linear):
-                # Keep router gate, decay/beta, and small indexer projections in native BF16/FP32!
-                if path.endswith((".gate", ".w_decay", ".w_beta", ".weights_proj")):
-                    return False
-                if getattr(module.weight, "shape", (0, 0))[-1] % group_size != 0:
-                    return False
-                return {"bits": trunk_bits, "group_size": group_size} if trunk_bits > 0 else False
-            return False
+        # Apply matching MLX quantization layout to dense linear/embedding modules before load_weights
+        if trunk_bits > 0 or embed_bits > 0 or lm_head_bits > 0:
+            def _pred(path: str, module: nn.Module):
+                if isinstance(module, nn.Embedding):
+                    return {"bits": embed_bits, "group_size": group_size} if embed_bits > 0 else False
+                if path == "lm_head":
+                    return {"bits": lm_head_bits, "group_size": group_size} if lm_head_bits > 0 else False
+                if isinstance(module, nn.Linear):
+                    # Keep router gate, decay/beta, and small indexer projections in native BF16/FP32!
+                    if path.endswith((".gate", ".w_decay", ".w_beta", ".weights_proj")):
+                        return False
+                    if getattr(module.weight, "shape", (0, 0))[-1] % group_size != 0:
+                        return False
+                    return {"bits": trunk_bits, "group_size": group_size} if trunk_bits > 0 else False
+                return False
 
-        nn.quantize(lm, class_predicate=_pred)
+            nn.quantize(lm, class_predicate=_pred)
 
-    weights = mx.load(str(trunk_path))
-    lm.load_weights(list(weights.items()), strict=False)
-    mx.eval(lm.parameters())
-    # Keep MLX allocator cache bounded so recycled expert buffers stay fast without exceeding working set
-    mx.set_cache_limit(1 << 30)
-    return lm, store, paged
+        # Strict trunk integrity verification: require exact 1-to-1 key and shape match!
+        expected_params = dict(tree_flatten(lm.parameters()))
+        weights = mx.load(str(trunk_path))
+        missing_keys = sorted(set(expected_params.keys()) - set(weights.keys()))
+        extra_keys = sorted(set(weights.keys()) - set(expected_params.keys()))
+        if missing_keys or extra_keys:
+            raise ValueError(
+                f"Trunk weight integrity mismatch for {trunk_path}: "
+                f"missing={len(missing_keys)} ({missing_keys[:5]}), extra={len(extra_keys)} ({extra_keys[:5]})"
+            )
+        for k, exp_arr in expected_params.items():
+            got_arr = weights[k]
+            if tuple(got_arr.shape) != tuple(exp_arr.shape):
+                raise ValueError(f"Trunk tensor shape mismatch for {k}: got {got_arr.shape}, expected {exp_arr.shape}")
+
+        lm.load_weights(list(weights.items()), strict=True)
+        mx.eval(lm.parameters())
+        # Keep MLX allocator cache bounded so recycled expert buffers stay fast without exceeding working set
+        mx.set_cache_limit(1 << 30)
+        return lm, store, paged
+    except Exception:
+        store.close()
+        raise

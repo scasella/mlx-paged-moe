@@ -582,3 +582,253 @@ def test_cold_prefill_metal_pool_and_pressure_isolation(tmp_path: Path, monkeypa
         assert int(mx.argmax(logits_stream, axis=-1).item()) == int(mx.argmax(logits_ref, axis=-1).item())
     finally:
         store.close()
+
+
+def test_cache_residency_independent_greedy_and_logit_parity(tmp_path: Path):
+    """P0 #1 regression: exact reproducer where cached-first accumulation flipped greedy token 245 vs 164."""
+    from mlx_paged_moe.paged_experts import prefill_layer_streaming
+
+    src_dir = tmp_path / "src_ckpt"
+    packed_dir = tmp_path / "packed"
+    _build_synthetic_mistral5_checkpoint(src_dir)
+    repack_mistral5_mxfp4(out_dir=packed_dir, src_dir=src_dir, trunk_bits=6, embed_bits=8, lm_head_bits=8)
+
+    prompt_arr = mx.array(np.random.default_rng(123).integers(1, 504, size=(1, 399), dtype=np.int32))
+    prompt_ids = prompt_arr[0].tolist()
+
+    lm, store, paged = load_paged_mistral5(
+        packed_dir, slots_per_layer=8, policy="slru", pressure_governor=False
+    )
+    try:
+        # 1. Direct lm(...) call: empty vs prewarmed 0..7 vs empty again
+        for p in paged:
+            p.cache.clear()
+        out_empty = lm(prompt_arr, cache=lm.make_cache(), logits_to_keep=1).logits[:, -1, :]
+        mx.eval(out_empty)
+
+        for p in paged:
+            p.cache.clear()
+            p.cache.warm_load(list(range(8)))
+        out_warm = lm(prompt_arr, cache=lm.make_cache(), logits_to_keep=1).logits[:, -1, :]
+        mx.eval(out_warm)
+
+        assert float(mx.max(mx.abs(out_empty - out_warm)).item()) == 0.0
+        assert int(mx.argmax(out_empty, axis=-1).item()) == int(mx.argmax(out_warm, axis=-1).item())
+
+        # 2. prefill_layer_streaming(...): empty vs prewarmed 0..7
+        for p in paged:
+            p.cache.clear()
+        s_empty = prefill_layer_streaming(lm, prompt_ids, lm.make_cache(), attn_chunk_size=128)
+        mx.eval(s_empty)
+
+        for p in paged:
+            p.cache.clear()
+            p.cache.warm_load(list(range(8)))
+        s_warm = prefill_layer_streaming(lm, prompt_ids, lm.make_cache(), attn_chunk_size=128)
+        mx.eval(s_warm)
+
+        assert float(mx.max(mx.abs(s_empty - s_warm)).item()) == 0.0
+        assert int(mx.argmax(s_empty, axis=-1).item()) == int(mx.argmax(s_warm, axis=-1).item())
+    finally:
+        store.close()
+
+
+def test_interrupted_and_corrupted_repack_resume_and_fingerprint(tmp_path: Path):
+    """P0 #2 regression: truncating/zeroing a completed slab before resume MUST re-pack it, not publish zeros."""
+    src_dir = tmp_path / "src_ckpt"
+    ref_dir = tmp_path / "ref_packed"
+    res_dir = tmp_path / "res_packed"
+    _build_synthetic_mistral5_checkpoint(src_dir, seed=9001)
+    repack_mistral5_mxfp4(out_dir=ref_dir, src_dir=src_dir, trunk_bits=6, embed_bits=8, lm_head_bits=8)
+
+    # Cannot overwrite completed pack without force=True
+    with pytest.raises(FileExistsError):
+        repack_mistral5_mxfp4(out_dir=ref_dir, src_dir=src_dir, trunk_bits=6, embed_bits=8, lm_head_bits=8)
+
+    # Simulate interruption after shard 1 by corrupting shard 2 temporarily so repack stops mid-way
+    sh2 = src_dir / "consolidated-00002-of-00002.safetensors"
+    sh2_backup = sh2.read_bytes()
+    sh2.unlink()
+    with pytest.raises(OSError):
+        repack_mistral5_mxfp4(out_dir=res_dir, src_dir=src_dir, trunk_bits=6, embed_bits=8, lm_head_bits=8)
+    assert not (res_dir / "slabs" / "manifest.json").exists()
+    sh2.write_bytes(sh2_backup)
+
+    # Mismatched quantization config on resume MUST raise ValueError (fingerprint mismatch)
+    with pytest.raises(ValueError, match="fingerprint mismatch"):
+        repack_mistral5_mxfp4(out_dir=res_dir, src_dir=src_dir, trunk_bits=4, embed_bits=8, lm_head_bits=8)
+
+    # Truncate shard 1's completed slab to 0 bytes (reproduces Astra's all-zero slab attack!)
+    slab1 = sorted((res_dir / "slabs").glob("layer_*.slab"))[0]
+    slab1.write_bytes(b"")
+
+    # Resume with matching config -> MUST detect corruption, re-pack shard 1, and match ref_dir byte-for-byte!
+    repack_mistral5_mxfp4(out_dir=res_dir, src_dir=src_dir, trunk_bits=6, embed_bits=8, lm_head_bits=8)
+    for ref_slab in sorted((ref_dir / "slabs").glob("layer_*.slab")):
+        got_bytes = (res_dir / "slabs" / ref_slab.name).read_bytes()
+        assert got_bytes == ref_slab.read_bytes()
+        assert any(b != 0 for b in got_bytes)
+
+
+def test_missing_expert_field_and_missing_trunk_key_rejected(tmp_path: Path):
+    """P0 #3 regression: missing expert tensor or trunk weight MUST fail loudly in repack AND loader."""
+    src_dir = tmp_path / "src_ckpt"
+    _build_synthetic_mistral5_checkpoint(src_dir, seed=9002)
+    idx_path = src_dir / "consolidated.safetensors.index.json"
+    orig_idx = json.loads(idx_path.read_text())
+
+    # 1. Drop one expert weight_scale -> repack MUST fail!
+    bad_exp_idx = {"metadata": {}, "weight_map": dict(orig_idx["weight_map"])}
+    scale_key = next(k for k in bad_exp_idx["weight_map"] if k.endswith(".w1.weight_scale"))
+    del bad_exp_idx["weight_map"][scale_key]
+    idx_path.write_text(json.dumps(bad_exp_idx))
+    with pytest.raises(ValueError, match="Incomplete MXFP4 expert pack"):
+        repack_mistral5_mxfp4(out_dir=tmp_path / "out_bad_exp", src_dir=src_dir)
+
+    # 2. Drop output.weight -> repack MUST fail!
+    bad_trunk_idx = {"metadata": {}, "weight_map": dict(orig_idx["weight_map"])}
+    del bad_trunk_idx["weight_map"]["output.weight"]
+    idx_path.write_text(json.dumps(bad_trunk_idx))
+    with pytest.raises(ValueError, match="Incomplete or mismatched trunk weights"):
+        repack_mistral5_mxfp4(out_dir=tmp_path / "out_bad_trunk", src_dir=src_dir)
+
+    # 3. Valid pack, then manually remove lm_head.weight from trunk.safetensors -> strict loader MUST fail!
+    idx_path.write_text(json.dumps(orig_idx))
+    good_dir = tmp_path / "out_good"
+    repack_mistral5_mxfp4(out_dir=good_dir, src_dir=src_dir)
+    trunk = mx.load(str(good_dir / "trunk.safetensors"))
+    del trunk["lm_head.weight"]
+    mx.save_safetensors(str(good_dir / "trunk.safetensors"), trunk)
+    with pytest.raises(ValueError, match="Trunk weight integrity mismatch"):
+        load_paged_mistral5(good_dir, slots_per_layer=4)
+
+
+def test_http_range_rejects_wrong_content_range_oversized_and_changed_etag(tmp_path: Path):
+    """P0 #4 regression: HTTP Range streamer MUST reject wrong Content-Range, oversized body, changed ETag, and giant headers."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import struct
+    import threading
+    from mlx_paged_moe.repack import _HttpRangeSafetensorsStreamer
+
+    payload = struct.pack("<Q", 2) + b"{}" + bytes(range(64))
+    mode = {"case": "wrong_range", "calls": 0}
+
+    class BadRangeHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_GET(self):
+            mode["calls"] += 1
+            hdr = self.headers.get("Range", "")
+            s_s, e_s = hdr.replace("bytes=", "").split("-")
+            s, e = int(s_s), int(e_s)
+            case = mode["case"]
+
+            if case == "giant_header":
+                bad = struct.pack("<Q", 100 * 1024 * 1024) + b"\x00" * 16
+                body = bad[s : e + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {s}-{e}/{len(bad)}")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if case == "wrong_range" and s == 10:
+                body = payload[0:4]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes 0-3/{len(payload)}")
+                self.send_header("Content-Length", "4")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if case == "oversized" and s == 10:
+                body = payload[10:22]  # 12 bytes when 4 requested!
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {s}-{e}/{len(payload)}")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            body = payload[s : e + 1]
+            etag = '"v2"' if (case == "etag_change" and s == 10) else '"v1"'
+            self.send_response(206)
+            self.send_header("ETag", etag)
+            self.send_header("Content-Range", f"bytes {s}-{e}/{len(payload)}")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), BadRangeHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        url = f"http://127.0.0.1:{port}/shard.safetensors"
+
+        # 1. Wrong Content-Range (0-3 for 10-13) rejected!
+        mode["case"] = "wrong_range"
+        with _HttpRangeSafetensorsStreamer(url, max_retries=1) as st:
+            with pytest.raises(ValueError, match="Content-Range mismatch"):
+                st._fetch_range_bytes(10, 14)
+
+        # 2. Oversized payload rejected (never silently truncated)!
+        mode["case"] = "oversized"
+        with _HttpRangeSafetensorsStreamer(url, max_retries=1) as st:
+            with pytest.raises(ValueError, match="Oversized HTTP Range payload"):
+                st._fetch_range_bytes(10, 14)
+
+        # 3. Changed ETag rejected!
+        mode["case"] = "etag_change"
+        with _HttpRangeSafetensorsStreamer(url, max_retries=1) as st:
+            with pytest.raises(ValueError, match="ETag changed"):
+                st._fetch_range_bytes(10, 14)
+
+        # 4. Giant header > 64 MiB rejected!
+        mode["case"] = "giant_header"
+        with pytest.raises(ValueError, match="Invalid safetensors header length"):
+            _HttpRangeSafetensorsStreamer(url, max_retries=1)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_cross_shard_qscale_weight_and_gdp_fusion(tmp_path: Path):
+    """P1 #10 regression: qscale_weight and fused GDP wq/wk/wv split across shards MUST apply FP8 rounding & fuse."""
+    src_dir = tmp_path / "src_ckpt"
+    packed_dir = tmp_path / "packed_qscale"
+    params = _build_synthetic_mistral5_checkpoint(src_dir, seed=7777)
+
+    # Split shard 1's layers.0.attention.wq.weight + add an FP8 qscale_weight placed in shard 2!
+    sh1_p = src_dir / "consolidated-00001-of-00002.safetensors"
+    sh2_p = src_dir / "consolidated-00002-of-00002.safetensors"
+    sh1 = dict(mx.load(str(sh1_p)))
+    sh2 = dict(mx.load(str(sh2_p)))
+    idx = json.loads((src_dir / "consolidated.safetensors.index.json").read_text())
+
+    # Move wk.weight into shard 2 and put wq.qscale_weight in shard 2 (cross-shard scale + cross-shard GDP fusion!)
+    wq = sh1["layers.0.attention.wq.weight"]
+    qscale = mx.full((wq.shape[0], wq.shape[1] // 32), 0.25, dtype=mx.float32)
+    sh2["layers.0.attention.wq.qscale_weight"] = qscale
+    sh2["layers.0.attention.wk.weight"] = sh1.pop("layers.0.attention.wk.weight")
+    idx["weight_map"]["layers.0.attention.wq.qscale_weight"] = "consolidated-00002-of-00002.safetensors"
+    idx["weight_map"]["layers.0.attention.wk.weight"] = "consolidated-00002-of-00002.safetensors"
+    mx.save_safetensors(str(sh1_p), sh1)
+    mx.save_safetensors(str(sh2_p), sh2)
+    (src_dir / "consolidated.safetensors.index.json").write_text(json.dumps(idx, indent=2))
+
+    # Reference via upstream mlx-vlm sanitize_consolidated
+    cfg = ModelConfig.from_dict(from_consolidated(params))
+    all_raw = {**sh1, **sh2}
+    sanitized = sanitize_consolidated(all_raw, cfg)
+    ref_qkv = sanitized["language_model.model.layers.0.attention.qkv.weight"]
+
+    repack_mistral5_mxfp4(
+        out_dir=packed_dir, src_dir=src_dir, trunk_bits=0, embed_bits=0, lm_head_bits=0
+    )
+    packed_trunk = mx.load(str(packed_dir / "trunk.safetensors"))
+    got_qkv = packed_trunk["model.layers.0.attention.qkv.weight"]
+    mx.eval(ref_qkv, got_qkv)
+    assert mx.array_equal(ref_qkv, got_qkv), "Cross-shard qscale_weight / GDP fusion mismatch vs stock mlx-vlm!"

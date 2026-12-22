@@ -50,9 +50,9 @@ def _run_turn(
     wall_s = time.perf_counter() - t0
     content = final_stats.get("content", "")
     reasoning = final_stats.get("reasoning_content", "")
-    full_text = (reasoning + "\n" + content).strip() if reasoning else content
     return {
-        "full_text": full_text,
+        "content": content,
+        "reasoning": reasoning,
         "wall_s": round(wall_s, 3),
         "stats": final_stats,
     }
@@ -79,6 +79,7 @@ def main() -> None:
     gov = getattr(lm, "_pressure_governor", None)
 
     report: dict[str, Any] = {
+        "schema_version": 2,
         "engine": "mlx-paged-moe-v3",
         "model_dir": model_dir.name,
         "load_s": load_s,
@@ -86,6 +87,8 @@ def main() -> None:
         "prefill_chunk_size": 1024,
         "lookahead": True,
         "pressure_governor": gov is not None,
+        "nocache_effective": all(store.reader(p.block_idx).nocache for p in paged),
+        "prefill_nocache_effective": all(store.reader(p.block_idx).prefill_nocache for p in paged),
     }
 
     try:
@@ -93,7 +96,9 @@ def main() -> None:
         if not args.skip_gsm8k:
             items = []
             n_pass = 0
+            n_pass_completed = 0
             tot_tok = 0
+            tot_steps = 0
             tot_dec_s = 0.0
             max_comp = 0.0
             peak_metal_all = 0.0
@@ -106,13 +111,18 @@ def main() -> None:
                 res = _run_turn(session, prompt, max_tokens=384, enable_thinking=False)
                 st = res["stats"]
                 cs = st["cache_stats"]
-                pred = _extract_gsm8k_num(res["full_text"])
+                # Score FINAL content only (never credit unfinished reasoning!)
+                pred = _extract_gsm8k_num(res["content"])
                 passed = _numeric_equal(pred, item["answer"])
+                finish_reason = st.get("finish_reason", "unknown")
+                completed_pass = passed and (finish_reason == "stop")
                 snap = macos_memory_pressure_snapshot()
                 max_comp = max(max_comp, snap["compressor_gib"])
                 peak_metal_all = max(peak_metal_all, st["peak_metal_gib"])
                 n_pass += int(passed)
+                n_pass_completed += int(completed_pass)
                 tot_tok += st["gen_tokens"]
+                tot_steps += int(st.get("decode_steps", max(0, st["gen_tokens"] - 1)))
                 tot_dec_s += st["decode_s"]
                 la_sub = cs.get("lookahead_submitted", 0)
                 la_hit = cs.get("lookahead_hits", 0)
@@ -122,7 +132,13 @@ def main() -> None:
                         "gold": item["answer"],
                         "pred": pred,
                         "passed": passed,
+                        "completed_pass": completed_pass,
+                        "finish_reason": finish_reason,
                         "gen_tokens": st["gen_tokens"],
+                        "decode_steps": int(st.get("decode_steps", max(0, st["gen_tokens"] - 1))),
+                        "prefill_s": st["prefill_s"],
+                        "decode_s": st["decode_s"],
+                        "wall_s": res["wall_s"],
                         "decode_tok_s": st["decode_tok_s"],
                         "prompt_tok_s": st["prefill_tok_s"],
                         "l1_hit_rate": cs["hit_rate"],
@@ -134,21 +150,27 @@ def main() -> None:
                         "compressor_gib": snap["compressor_gib"],
                         "wired_gib": snap["wired_gib"],
                         "pressure_level": snap["pressure_level"],
+                        "content": res["content"],
+                        "reasoning_content": res["reasoning"],
                     }
                 )
                 print(
-                    f"  [{item['item_id']}] {'PASS' if passed else 'FAIL'} (pred={pred} gold={item['answer']}) | "
-                    f"{st['decode_tok_s']:5.2f} tok/s ({st['gen_tokens']:3d}t) | "
+                    f"  [{item['item_id']}] {'PASS' if passed else 'FAIL'} ({finish_reason}, pred={pred} gold={item['answer']}) | "
+                    f"{st['decode_tok_s']:5.2f} tok/s ({st['gen_tokens']:3d}t in {st['decode_s']:.2f}s) | "
                     f"L1={cs['hit_rate']:.2f} L2={cs['l2_ubc_hit_rate']:.2f} slots={paged[0].cache.capacity} | "
                     f"comp={snap['compressor_gib']:.2f}G lvl={snap['pressure_level']}",
                     flush=True,
                 )
-            mean_tps = round(tot_tok / max(tot_dec_s, 1e-4), 2)
+            mean_tps = round(tot_steps / max(tot_dec_s, 1e-4), 2)
             report["gsm8k"] = {
                 "n_passed": n_pass,
+                "n_passed_completed": n_pass_completed,
                 "n_items": len(items),
                 "accuracy": round(n_pass / max(len(items), 1), 4),
+                "completed_accuracy": round(n_pass_completed / max(len(items), 1), 4),
                 "total_gen_tokens": tot_tok,
+                "total_decode_steps": tot_steps,
+                "total_decode_s": round(tot_dec_s, 3),
                 "mean_decode_tok_s": mean_tps,
                 "max_compressor_gib": round(max_comp, 2),
                 "peak_metal_gib": round(peak_metal_all, 2),
@@ -157,8 +179,8 @@ def main() -> None:
                 "items": items,
             }
             print(
-                f"  => GSM8K [mlx-paged-moe v3]: {n_pass}/20 ({100*n_pass/20:.1f}%) | "
-                f"mean={mean_tps:.2f} tok/s ({tot_tok}t total) | max_comp={max_comp:.2f}G | peak_metal={peak_metal_all:.2f}G",
+                f"  => GSM8K [mlx-paged-moe v3]: {n_pass}/20 ({n_pass_completed}/20 completed) | "
+                f"mean={mean_tps:.2f} tok/s ({tot_steps} steps / {tot_dec_s:.1f}s) | max_comp={max_comp:.2f}G",
                 flush=True,
             )
 
@@ -171,15 +193,23 @@ def main() -> None:
             st = res["stats"]
             cs = st["cache_stats"]
             pf_cs = st["prefill_cache_stats"]
-            ok = needle in res["full_text"]
+            finish_reason = st.get("finish_reason", "unknown")
+            in_content = needle in res["content"]
+            in_reasoning = needle in res["reasoning"]
+            ok = in_content and (finish_reason == "stop")
             snap = macos_memory_pressure_snapshot()
             sw = _swap_usage()
             long_out[cname] = {
                 "prompt_n": st["prompt_tokens"],
                 "needle": needle,
                 "needle_correct": ok,
+                "needle_in_content": in_content,
+                "needle_in_reasoning": in_reasoning,
+                "finish_reason": finish_reason,
                 "prompt_tok_s": st["prefill_tok_s"],
                 "prompt_s": st["prefill_s"],
+                "decode_s": st["decode_s"],
+                "decode_steps": int(st.get("decode_steps", max(0, st["gen_tokens"] - 1))),
                 "prefill_nocache_reads": pf_cs["prefill_nocache_reads"],
                 "prefill_l1_evictions": pf_cs["evictions"],
                 "decode_tok_s": st["decode_tok_s"],
@@ -194,10 +224,11 @@ def main() -> None:
                 "slots": paged[0].cache.capacity,
                 "pressure": snap,
                 "swap": sw,
-                "text_preview": res["full_text"][:300],
+                "content": res["content"],
+                "reasoning_content": res["reasoning"],
             }
             print(
-                f"  [{cname}] needle={'PASS' if ok else 'FAIL'} ({needle}) | "
+                f"  [{cname}] needle={'PASS' if ok else 'FAIL'} (content={in_content} reason={in_reasoning} fin={finish_reason}) | "
                 f"pf={st['prefill_tok_s']:6.1f} tok/s ({st['prefill_s']:.2f}s for {st['prompt_tokens']}t) | "
                 f"dec={st['decode_tok_s']:5.2f} tok/s ({st['gen_tokens']}t) | "
                 f"peak={st['peak_metal_gib']:.2f}G L1={cs['hit_rate']:.2f} L2={cs['l2_ubc_hit_rate']:.2f} "

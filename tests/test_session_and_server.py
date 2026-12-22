@@ -252,3 +252,148 @@ def test_openai_server_health_models_nonstream_and_sse_streaming(tmp_path: Path)
         server.shutdown()
         server.server_close()
         store.close()
+
+
+def test_session_invalidates_kv_cache_on_exception(tmp_path: Path, monkeypatch):
+    """P0 #12 regression: failed prefill/decode MUST invalidate mutated KV/GDP state."""
+    import pytest
+
+    src_dir = tmp_path / "src_ckpt"
+    packed_dir = tmp_path / "packed"
+    _build_synthetic_mistral5_checkpoint(src_dir, seed=5151)
+    repack_mistral5_mxfp4(out_dir=packed_dir, src_dir=src_dir, trunk_bits=6, embed_bits=8, lm_head_bits=8)
+
+    lm, store, paged = load_paged_mistral5(packed_dir, slots_per_layer=8, policy="slru")
+    tok = _TinyDummyTokenizer()
+    try:
+        sess = ConversationSession(lm, tok, paged, prefill_chunk_size=16)
+        p1 = [1, 3, 70, 80, 90, 4, 34, 35]
+        s1 = None
+        for d in sess.stream_from_token_ids(p1, max_tokens=4, sampling=SamplingConfig(temp=0.0)):
+            if d.stats is not None:
+                s1 = d.stats
+        assert s1 is not None
+        assert sess.cached_context_tokens > 0
+
+        # Inject an exception right after incremental prefill mutates the KV cache in-place!
+        orig_prefill = sess._prefill_chunks
+
+        def _failing_prefill(delta_ids, cache):
+            orig_prefill(delta_ids, cache)
+            raise RuntimeError("injected GPU failure after KV mutation")
+
+        monkeypatch.setattr(sess, "_prefill_chunks", _failing_prefill)
+        p2 = p1 + s1["generated_ids"] + [2, 3, 100, 110, 4, 34, 35]
+        with pytest.raises(RuntimeError, match="injected GPU failure"):
+            list(sess.stream_from_token_ids(p2, max_tokens=4, sampling=SamplingConfig(temp=0.0)))
+
+        # Cache MUST be invalidated so next request does NOT reuse drifted KV state!
+        assert sess.cached_context_tokens == 0
+        monkeypatch.setattr(sess, "_prefill_chunks", orig_prefill)
+
+        s_after = None
+        for d in sess.stream_from_token_ids(p2, max_tokens=6, sampling=SamplingConfig(temp=0.0)):
+            if d.stats is not None:
+                s_after = d.stats
+        assert s_after is not None
+        assert s_after["prefix_reused_tokens"] == 0
+
+        # Compare bit-exact against a clean reset session
+        sess.reset()
+        s_clean = None
+        for d in sess.stream_from_token_ids(p2, max_tokens=6, sampling=SamplingConfig(temp=0.0)):
+            if d.stats is not None:
+                s_clean = d.stats
+        assert s_clean is not None
+        assert s_after["generated_ids"] == s_clean["generated_ids"]
+    finally:
+        store.close()
+
+
+def test_stop_strings_earliest_match_and_server_hardening(tmp_path: Path, monkeypatch):
+    """P1 #6/#7 regression: earliest stop-string resolution, /v1/completions SSE 'text' field,
+    default sampling flags, 400/413 validation, no wildcard CORS by default, and orderly shutdown."""
+    src_dir = tmp_path / "src_ckpt"
+    packed_dir = tmp_path / "packed"
+    _build_synthetic_mistral5_checkpoint(src_dir, seed=6161)
+    repack_mistral5_mxfp4(out_dir=packed_dir, src_dir=src_dir, trunk_bits=6, embed_bits=8, lm_head_bits=8)
+
+    lm, store, paged = load_paged_mistral5(packed_dir, slots_per_layer=8, policy="slru")
+
+    class _WordTok(_TinyDummyTokenizer):
+        def decode(self, ids) -> str:
+            return "".join("hello" if int(i) == 77 else "x" for i in ids if int(i) not in (1, 2, 3, 4, 34, 35))
+
+    tok = _WordTok()
+    sess = ConversationSession(lm, tok, paged, prefill_chunk_size=16)
+
+    # 1. Earliest stop-string match: token 77 -> "hello", stop=["lo", "el"] MUST emit "h", NOT "hel"!
+    monkeypatch.setattr("mlx_paged_moe.session.sample_next_token", lambda logits, cfg, gen=None: 77)
+    deltas = list(
+        sess.stream_from_token_ids([1, 3, 65, 4, 34, 35], max_tokens=4, stop=["lo", "el"], reuse_kv_cache=False)
+    )
+    final_s = deltas[-1].stats
+    assert final_s is not None
+    assert final_s["content"] == "h"
+    assert final_s["finish_reason"] == "stop"
+
+    # 2. Server hardening: /v1/completions SSE uses "text" (not "delta"), 400/413 checks, no wildcard CORS
+    server = create_openai_server(
+        sess,
+        paged,
+        host="127.0.0.1",
+        port=0,
+        model_name="nemochonk-hardened",
+        default_sampling=SamplingConfig(temp=0.0, top_k=5, min_p=0.1, repetition_penalty=1.05, seed=7),
+        max_body_bytes=1024,
+    )
+    port = server.server_address[1]
+    base = f"http://127.0.0.1:{port}"
+    th = threading.Thread(target=server.serve_forever, daemon=True)
+    th.start()
+    try:
+        # No wildcard CORS header by default
+        h = requests.get(f"{base}/health", timeout=10)
+        assert h.status_code == 200
+        assert "Access-Control-Allow-Origin" not in h.headers
+
+        # Oversized body -> 413
+        big = requests.post(
+            f"{base}/v1/completions",
+            data=("{" + " " * 1500 + "}").encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            timeout=10,
+        )
+        assert big.status_code == 413
+
+        # Invalid max_tokens -> 400 JSON error (not 500 or raw traceback)
+        bad = requests.post(
+            f"{base}/v1/completions",
+            json={"prompt": "hi", "max_tokens": -5},
+            timeout=10,
+        )
+        assert bad.status_code == 400
+
+        # Streaming /v1/completions final chunk MUST use "text": "" (never "delta")
+        r_sse = requests.post(
+            f"{base}/v1/completions",
+            json={"prompt": "hi", "max_tokens": 2, "stream": True},
+            stream=True,
+            timeout=30,
+        )
+        assert r_sse.status_code == 200
+        events = []
+        for raw_ln in r_sse.iter_lines(decode_unicode=True):
+            if raw_ln and raw_ln.startswith("data: "):
+                p = raw_ln[6:]
+                if p == "[DONE]":
+                    break
+                events.append(json.loads(p))
+        assert len(events) >= 2
+        final_choice = events[-1]["choices"][0]
+        assert "text" in final_choice and "delta" not in final_choice
+        assert final_choice["finish_reason"] in ("stop", "length")
+    finally:
+        server.shutdown()
+        server.server_close()
+        store.close()

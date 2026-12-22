@@ -184,6 +184,12 @@ def auto_slots_per_layer(
       - 48-64 GB Mac -> ~310-470 slots
       - 96+ GB Mac -> all 512 experts resident in L1 Metal
     """
+    if num_moe_layers <= 0 or num_experts <= 0 or expert_stride_bytes <= 0:
+        raise ValueError(
+            f"Invalid MoE geometry: layers={num_moe_layers}, experts={num_experts}, stride={expert_stride_bytes}"
+        )
+    if min_slots < 1:
+        raise ValueError(f"min_slots must be >= 1, got {min_slots}")
     if max_working_set_bytes is None or total_memory_bytes is None:
         try:
             import mlx.core as mx
@@ -195,7 +201,8 @@ def auto_slots_per_layer(
                 total_memory_bytes = int(info["memory_size"])
         except Exception:
             pass
-    assert max_working_set_bytes is not None
+    if max_working_set_bytes is None or max_working_set_bytes <= 0:
+        raise ValueError(f"Invalid max_working_set_bytes: {max_working_set_bytes}")
     if total_memory_bytes is None:
         # Infer unified RAM size from Apple Silicon's ~74% recommendedMaxWorkingSetSize ratio
         total_memory_bytes = int(max_working_set_bytes / 0.74)
@@ -205,11 +212,17 @@ def auto_slots_per_layer(
         os_l2_reserve_bytes = min(int(16.0 * (1 << 30)), int(0.66 * total_memory_bytes))
 
     metal_cap = min(max_working_set_bytes - headroom_bytes, total_memory_bytes - os_l2_reserve_bytes)
+    per_slot_all_layers = num_moe_layers * expert_stride_bytes
     avail = metal_cap - trunk_bytes
-    if avail <= 0:
-        return min_slots
-    slots = avail // (num_moe_layers * expert_stride_bytes)
-    return max(min_slots, min(num_experts, int(slots)))
+    min_required_bytes = min_slots * per_slot_all_layers
+    if avail < min_required_bytes:
+        raise ValueError(
+            f"Insufficient Metal memory budget ({metal_cap / (1 << 30):.2f} GiB effective cap) for trunk "
+            f"({trunk_bytes / (1 << 30):.2f} GiB) + {min_slots} slots/layer "
+            f"({min_required_bytes / (1 << 30):.2f} GiB); pass an explicit --slots override or larger --max-vram-gib"
+        )
+    slots = int(avail // per_slot_all_layers)
+    return min(num_experts, slots)
 
 
 class SLRUExpertCache:
@@ -236,22 +249,31 @@ class SLRUExpertCache:
             raise ValueError(f"capacity must be >= 1, got {capacity}")
         if policy not in ("slru", "lru"):
             raise ValueError(f"Unknown cache policy {policy!r}; expected 'slru' or 'lru'")
+        if not (0.0 <= protected_fraction < 1.0):
+            raise ValueError(f"protected_fraction must be in [0, 1), got {protected_fraction}")
         self.capacity = int(capacity)
         self.policy = policy
+        self.protected_fraction = float(protected_fraction)
         self._loader = loader
         self._raw_decoder = raw_decoder
-        if policy == "lru" or capacity < 4:
-            self.protected_cap = 0
-            self.probation_cap = self.capacity
-        else:
-            self.protected_cap = max(1, int(round(self.capacity * protected_fraction)))
-            self.probation_cap = max(1, self.capacity - self.protected_cap)
+        self.protected_cap = 0
+        self.probation_cap = self.capacity
+        self._recompute_segment_caps()
         self._probation: OrderedDict[int, Any] = OrderedDict()
         self._protected: OrderedDict[int, Any] = OrderedDict()
         # Int-only ghost ring (0 Metal bytes) so new domains wider than probation_cap promote cleanly
         self._ghost: OrderedDict[int, None] = OrderedDict()
         self._ghost_cap = max(self.capacity, 32)
         self.stats = ExpertCacheStats()
+
+    def _recompute_segment_caps(self) -> None:
+        if self.policy == "lru" or self.capacity < 4 or self.protected_fraction <= 0.0:
+            self.protected_cap = 0
+            self.probation_cap = self.capacity
+        else:
+            p_cap = int(round(self.capacity * self.protected_fraction))
+            self.protected_cap = min(self.capacity - 1, max(1, p_cap))
+            self.probation_cap = self.capacity - self.protected_cap
 
     def __len__(self) -> int:
         return len(self._probation) + len(self._protected)
@@ -388,7 +410,7 @@ class SLRUExpertCache:
         return val
 
     def warm_load(self, expert_ids: Sequence[int]) -> None:
-        """Pre-populate cache up to capacity (optional startup warming)."""
+        """Pre-populate cache up to capacity (enforcing `len(self) <= self.capacity`)."""
         for e in expert_ids[: self.capacity]:
             ei = int(e)
             if ei in self:
@@ -399,6 +421,7 @@ class SLRUExpertCache:
             else:
                 val = loaded
             if self.protected_cap > 0 and len(self._protected) < self.protected_cap:
+                self._evict_one_for_space()
                 self._protected[ei] = val
             else:
                 self._insert_probation(ei, val)
@@ -411,23 +434,20 @@ class SLRUExpertCache:
     def set_capacity(self, new_capacity: int) -> int:
         """Dynamically resize SLRU capacity (evicting excess LRU entries immediately in O(delta)).
 
+        Preserves the configured `protected_fraction` across repeated resize cycles.
         Returns the number of evicted expert entries.
         """
         new_cap = max(1, int(new_capacity))
         if new_cap == self.capacity:
             return 0
         self.capacity = new_cap
-        if self.policy == "lru" or new_cap < 4:
-            self.protected_cap = 0
-            self.probation_cap = new_cap
+        self._recompute_segment_caps()
+        if self.protected_cap == 0:
             # Demote protected into probation preserving recency
             while self._protected:
                 k, v = self._protected.popitem(last=False)
                 self._probation[k] = v
         else:
-            frac = self.protected_cap / max(1, self.protected_cap + self.probation_cap) if (self.protected_cap + self.probation_cap) > 0 else 0.75
-            self.protected_cap = max(1, int(round(new_cap * frac)))
-            self.probation_cap = max(1, new_cap - self.protected_cap)
             while len(self._protected) > self.protected_cap:
                 dk, dv = self._protected.popitem(last=False)
                 self._probation[dk] = dv
@@ -452,7 +472,7 @@ class SLRUExpertCache:
 class MemoryPressureGovernor:
     """Live macOS memory-pressure-aware SLRU slot governor preventing desktop swap cliffs.
 
-    Polls `macos_memory_pressure_snapshot()` (~0.8us) every `check_interval` decode steps:
+    Polls `macos_memory_pressure_snapshot()` (~3us) every `check_interval` decode steps:
       - Normal pressure & compressor < `recover_compressor_gib`: gently restores toward `base_slots`.
       - Warning pressure (`level >= 2`) or compressor >= `warn_compressor_gib`: trims SLRU capacity
         to `warn_fraction * base_slots` and calls `mx.clear_cache()` to return wired Metal RAM.

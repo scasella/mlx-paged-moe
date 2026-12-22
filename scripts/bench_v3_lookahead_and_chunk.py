@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import time
@@ -58,7 +59,12 @@ def main() -> None:
             res = greedy_generate(lm, tok, p_eval, max_tokens=64)
             st = aggregate_cache_stats(paged)
             k = "lookahead_on" if la else "lookahead_off"
-            la_nocache[k] = {**{x: v for x, v in res.items() if x != "text"}, "cache_stats": st, "text_hash": hash(res["text"])}
+            la_nocache[k] = {
+                **{x: v for x, v in res.items() if x != "text"},
+                "nocache_effective": all(store.reader(p.block_idx).nocache for p in paged),
+                "cache_stats": st,
+                "text_sha256": hashlib.sha256(res["text"].encode("utf-8")).hexdigest(),
+            }
             print(
                 f"  [F_NOCACHE {k:13s}] dec={res['decode_tok_s']:5.2f} tok/s | io={st['io_wait_ms']:6.0f}ms | "
                 f"L1={100*st['hit_rate']:.1f}% | la_hits={st['lookahead_hits']}/{st['lookahead_submitted']} | peak={res['peak_metal_gib']:.2f}G",
@@ -66,7 +72,7 @@ def main() -> None:
             )
         finally:
             store.close(); del lm, paged; mx.clear_cache()
-    assert la_nocache["lookahead_off"]["text_hash"] == la_nocache["lookahead_on"]["text_hash"], "Bit-exact mismatch!"
+    assert la_nocache["lookahead_off"]["text_sha256"] == la_nocache["lookahead_on"]["text_sha256"], "Bit-exact mismatch!"
     report["lookahead_nocache_ab"] = la_nocache
 
     # ------------------------------------------------------------------

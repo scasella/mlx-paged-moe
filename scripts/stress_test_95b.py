@@ -134,6 +134,7 @@ def main() -> None:
     ap.add_argument("--model-dir", type=Path, default=repo_root / "models/nemochonk-nano-paged")
     ap.add_argument("--out-json", type=Path, default=repo_root / "results/stress_test_95b.json")
     ap.add_argument("--teacher-json", type=Path, default=None, help="Optional reference teacher GSM8K JSON")
+    ap.add_argument("--purge", action="store_true", help="Opt-in: run `sudo -n purge` before cold-NVMe test")
     args = ap.parse_args()
     model_dir = args.model_dir
     out_json = args.out_json
@@ -141,15 +142,17 @@ def main() -> None:
 
     report: dict[str, Any] = {}
 
-    # Check if passwordless `sudo -n purge` is available (do NOT block for password!)
-    purge_ok = False
-    try:
-        rc = subprocess.run(["sudo", "-n", "purge"], capture_output=True, timeout=10)
-        purge_ok = rc.returncode == 0
-    except Exception:
-        purge_ok = False
-    report["sudo_purge_available"] = purge_ok
-    print(f"[env] sudo -n purge available: {purge_ok} | initial {_phys_mem()} | {_swap_usage()}", flush=True)
+    # Never purge system-wide caches unless explicitly requested via --purge
+    purge_ran = False
+    if args.purge:
+        try:
+            rc = subprocess.run(["sudo", "-n", "purge"], capture_output=True, timeout=10)
+            purge_ran = rc.returncode == 0
+        except Exception:
+            purge_ran = False
+    report["sudo_purge_requested"] = bool(args.purge)
+    report["sudo_purge_ran"] = purge_ran
+    print(f"[env] sudo purge requested={args.purge} ran={purge_ran} | initial {_phys_mem()} | {_swap_usage()}", flush=True)
 
     # ----------------------------------------------------------------------
     # STRESS TEST 1: True 0%-UBC Cold-NVMe Decode (`nocache=True`, F_NOCACHE)
@@ -271,7 +274,7 @@ def main() -> None:
             "items": gsm_items_out,
         }
         print(
-            f"  => GSM8K 010..019: {n_pass_10_19}/10 (combined 000..019 = {10 + n_pass_10_19}/20 vs teacher 18/20) | "
+            f"  => GSM8K 010..019: {n_pass_10_19}/10 | "
             f"mean_decode={report['gsm8k_10_19']['mean_decode_tok_s_10_19']:.2f} tok/s",
             flush=True,
         )

@@ -73,14 +73,16 @@ def _chat(base: str, user_text: str, *, max_tokens: int, enable_thinking: bool, 
     wall_s = time.perf_counter() - t0
     r.raise_for_status()
     data = r.json()
-    msg = data["choices"][0]["message"]
+    choice0 = data["choices"][0]
+    msg = choice0["message"]
     content = msg.get("content") or ""
     reasoning = msg.get("reasoning_content") or ""
+    finish_reason = choice0.get("finish_reason") or "unknown"
     timings = data.get("timings") or {}
     return {
         "content": content,
         "reasoning": reasoning,
-        "full_text": (reasoning + "\n" + content).strip() if reasoning else content,
+        "finish_reason": finish_reason,
         "wall_s": round(wall_s, 3),
         "prompt_n": int(timings.get("prompt_n") or (data.get("usage") or {}).get("prompt_tokens", 0)),
         "predicted_n": int(timings.get("predicted_n") or (data.get("usage") or {}).get("completion_tokens", 0)),
@@ -106,10 +108,12 @@ def main() -> None:
     ap.add_argument("--timeout", type=float, default=900.0, help="Per-request HTTP timeout in seconds for long-context prompts")
     args = ap.parse_args()
 
+    args.out_json.parent.mkdir(parents=True, exist_ok=True)
     model_dir = args.model_dir
     tok = TekkenChatTokenizer(model_dir / "tekken.json")
     gsm_rows = _fetch_gsm8k_20(args.gsm8k_json)
     report: dict[str, Any] = {
+        "schema_version": 2,
         "label": args.label,
         "gguf": args.gguf.name,
         "gguf_gib": round(args.gguf.stat().st_size / (1 << 30), 2),
@@ -183,8 +187,10 @@ def main() -> None:
                     f"Question: {item['question']}"
                 )
                 res = _chat(base, prompt, max_tokens=384, enable_thinking=False)
-                pred = _extract_gsm8k_num(res["full_text"])
+                # Score FINAL content only (never credit unfinished reasoning!)
+                pred = _extract_gsm8k_num(res["content"])
                 passed = _numeric_equal(pred, item["answer"])
+                completed_pass = passed and (res["finish_reason"] == "stop")
                 snap = macos_memory_pressure_snapshot()
                 max_comp = max(max_comp, snap["compressor_gib"])
                 n_pass += int(passed)
@@ -196,24 +202,36 @@ def main() -> None:
                         "gold": item["answer"],
                         "pred": pred,
                         "passed": passed,
+                        "completed_pass": completed_pass,
+                        "finish_reason": res["finish_reason"],
                         "gen_tokens": res["predicted_n"],
+                        "prompt_ms": res["prompt_ms"],
+                        "predicted_ms": res["predicted_ms"],
+                        "wall_s": res["wall_s"],
                         "decode_tok_s": res["decode_tok_s"],
                         "prompt_tok_s": res["prompt_tok_s"],
                         "compressor_gib": snap["compressor_gib"],
                         "wired_gib": snap["wired_gib"],
                         "pressure_level": snap["pressure_level"],
+                        "content": res["content"],
+                        "reasoning": res["reasoning"],
                     }
                 )
                 print(
-                    f"  [{item['item_id']}] {'PASS' if passed else 'FAIL'} (pred={pred} gold={item['answer']}) | "
-                    f"{res['decode_tok_s']:5.2f} tok/s ({res['predicted_n']:3d}t) | comp={snap['compressor_gib']:.2f}G lvl={snap['pressure_level']}",
+                    f"  [{item['item_id']}] {'PASS' if passed else 'FAIL'} ({res['finish_reason']}, pred={pred} gold={item['answer']}) | "
+                    f"{res['decode_tok_s']:5.2f} tok/s ({res['predicted_n']:3d}t in {res['predicted_ms']/1000:.2f}s) | comp={snap['compressor_gib']:.2f}G lvl={snap['pressure_level']}",
                     flush=True,
                 )
             mean_tps = round(tot_tok / max(tot_ms / 1000.0, 1e-4), 2)
+            n_pass_completed = sum(1 for x in items if x["completed_pass"])
             report["gsm8k"] = {
                 "n_passed": n_pass,
+                "n_passed_completed": n_pass_completed,
                 "n_items": len(items),
                 "accuracy": round(n_pass / max(len(items), 1), 4),
+                "completed_accuracy": round(n_pass_completed / max(len(items), 1), 4),
+                "total_gen_tokens": tot_tok,
+                "total_predicted_s": round(tot_ms / 1000.0, 3),
                 "mean_decode_tok_s": mean_tps,
                 "max_compressor_gib": round(max_comp, 2),
                 "swap_after": _swap_usage(),
@@ -238,21 +256,28 @@ def main() -> None:
         for cname, target_t, needle in (("ctx_4k_think", 4096, "73942"), ("ctx_8k_think", 8192, "84109")):
             txt = _build_realistic_long_context(tok, target_t, needle)
             res = _chat(base, txt, max_tokens=160, enable_thinking=True, timeout=args.timeout)
-            ok = needle in res["full_text"]
+            in_content = needle in res["content"]
+            in_reasoning = needle in res["reasoning"]
+            ok = in_content and (res["finish_reason"] == "stop")
             snap = macos_memory_pressure_snapshot()
             sw = _swap_usage()
             long_out[cname] = {
                 "prompt_n": res["prompt_n"],
                 "needle": needle,
                 "needle_correct": ok,
+                "needle_in_content": in_content,
+                "needle_in_reasoning": in_reasoning,
+                "finish_reason": res["finish_reason"],
                 "prompt_tok_s": res["prompt_tok_s"],
                 "prompt_s": round(res["prompt_ms"] / 1000.0, 2),
+                "predicted_s": round(res["predicted_ms"] / 1000.0, 2),
                 "decode_tok_s": res["decode_tok_s"],
                 "predicted_n": res["predicted_n"],
                 "wall_s": res["wall_s"],
                 "pressure": snap,
                 "swap": sw,
-                "text_preview": res["full_text"][:300],
+                "content": res["content"],
+                "reasoning": res["reasoning"],
             }
             print(
                 f"  [{cname}] needle={'PASS' if ok else 'FAIL'} ({needle}) | "

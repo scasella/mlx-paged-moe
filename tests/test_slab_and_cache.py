@@ -167,3 +167,99 @@ def test_memory_pressure_governor_throttles_and_recovers():
     assert gov.maybe_adjust() == 18
     assert c1.capacity == 18
     assert gov.recover_events == 1
+
+
+def test_warm_load_respects_capacity_on_populated_cache():
+    cache = SLRUExpertCache(capacity=8, loader=lambda e: f"E{e}", policy="slru")
+    for e in range(8):
+        cache.get(e)
+    assert len(cache) == 8
+    cache.warm_load(list(range(10, 20)))
+    assert len(cache) == 8
+
+
+def test_governor_repeated_resize_preserves_protected_fraction():
+    from mlx_paged_moe.cache import MemoryPressureGovernor
+
+    c = SLRUExpertCache(capacity=45, loader=lambda e: f"E{e}", policy="slru", protected_fraction=0.75)
+    assert c.protected_cap == 34 and c.probation_cap == 11
+    state = {"available": True, "pressure_level": 1, "compressor_gib": 2.0}
+    gov = MemoryPressureGovernor([c], base_slots=45, min_slots=16, check_interval=1, snapshot_fn=lambda: dict(state))
+    for _ in range(5):
+        state["pressure_level"] = 4
+        gov.maybe_adjust()
+        assert c.capacity == 16 and c.protected_cap == 12 and c.probation_cap == 4
+        state["pressure_level"] = 1
+        while c.capacity < 45:
+            gov.maybe_adjust()
+        assert c.capacity == 45
+        assert c.protected_cap == 34 and c.probation_cap == 11
+
+
+def test_auto_slots_rejects_impossible_memory_budget():
+    with pytest.raises(ValueError, match="Insufficient Metal memory budget"):
+        auto_slots_per_layer(
+            num_moe_layers=28,
+            num_experts=512,
+            expert_stride_bytes=3_342_336,
+            trunk_bytes=int(4.22 * (1 << 30)),
+            max_working_set_bytes=int(5.0 * (1 << 30)),
+            total_memory_bytes=int(6.0 * (1 << 30)),
+            min_slots=16,
+        )
+
+
+def test_slab_manifest_reader_and_pwrite_all_integrity(tmp_path: Path, monkeypatch):
+    from mlx_paged_moe.slab import pwrite_all
+
+    layout = ExpertSlabLayout.for_mxfp4_glu2(expert_latent_dim=128, expert_hidden_dim=256)
+    slab_path = tmp_path / "layer_00.slab"
+    expected_sz = 4 * layout.record_stride_bytes
+
+    # Truncated slab rejected
+    slab_path.write_bytes(b"\x00" * (expected_sz - 16))
+    with pytest.raises(ValueError, match="size mismatch"):
+        LayerSlabReader(slab_path, layout, 4)
+
+    # Oversized slab rejected
+    slab_path.write_bytes(b"\x00" * (expected_sz + 16))
+    with pytest.raises(ValueError, match="size mismatch"):
+        LayerSlabReader(slab_path, layout, 4)
+
+    # Tampered manifest stride / path traversal rejected
+    m_dict = SlabManifest(
+        format=FORMAT_VERSION,
+        source_repo="t",
+        num_moe_layers=1,
+        moe_block_indices=[0],
+        num_experts=4,
+        layout=layout,
+        layers={"0": "layer_00.slab"},
+        trunk_quant={},
+    ).to_dict()
+    bad_stride = dict(m_dict, record_stride_bytes=layout.record_stride_bytes + 64)
+    with pytest.raises(ValueError, match="Non-canonical"):
+        SlabManifest.from_dict(bad_stride)
+    bad_path = dict(m_dict, layers={"0": "../escape.slab"})
+    with pytest.raises(ValueError, match="Invalid slab filename"):
+        SlabManifest.from_dict(bad_path)
+
+    # pwrite_all loops cleanly across partial os.pwrite writes
+    out_p = tmp_path / "partial.bin"
+    fd = os.open(str(out_p), os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+    real_pwrite = os.pwrite
+    calls = []
+
+    def _short_pwrite(f, data, off):
+        mv = memoryview(data)
+        n = min(len(mv), 5)
+        calls.append((off, n))
+        return real_pwrite(f, mv[:n], off)
+
+    monkeypatch.setattr(os, "pwrite", _short_pwrite)
+    try:
+        pwrite_all(fd, b"0123456789abcdef", 0)
+    finally:
+        os.close(fd)
+    assert len(calls) == 4
+    assert out_p.read_bytes() == b"0123456789abcdef"

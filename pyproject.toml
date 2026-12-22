@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "mlx-paged-moe"
 version = "0.1.0"
-description = "Zero-loss dynamic-SLRU NVMe-paged MXFP4 MoE runtime with shortcut router-ahead prefetch for Apple Silicon MLX"
+description = "Dynamic-SLRU NVMe-paged native-MXFP4 MoE runtime with shortcut router-ahead prefetch for Apple Silicon MLX"
 readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.11"
@@ -17,6 +17,7 @@ dependencies = [
     "mistral-common>=1.5.0",
     "tiktoken>=0.8.0",
     "numpy>=1.26.0",
+    "requests>=2.31.0",
 ]
 
 [project.optional-dependencies]

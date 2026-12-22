@@ -71,6 +71,18 @@ def _align_up(n: int, align: int) -> int:
     return ((n + align - 1) // align) * align
 
 
+def pwrite_all(fd: int, data: bytes | bytearray | memoryview, offset: int) -> None:
+    """Write every byte of `data` at `offset` via os.pwrite(), looping on partial writes."""
+    mv = memoryview(data)
+    total = len(mv)
+    written = 0
+    while written < total:
+        n = os.pwrite(fd, mv[written:], offset + written)
+        if n <= 0:
+            raise OSError(f"Short os.pwrite at offset {offset + written}: wrote {n} bytes ({written}/{total})")
+        written += n
+
+
 _NP_DTYPES: dict[str, np.dtype] = {
     "uint8": np.dtype(np.uint8),
     "uint32": np.dtype(np.uint32),
@@ -158,6 +170,25 @@ class ExpertSlabLayout:
             fields=tuple(fields),
         )
 
+    def validate(self) -> None:
+        """Verify this layout exactly matches the canonical MXFP4 2-projection slab layout."""
+        if self.alignment <= 0:
+            raise ValueError(f"Invalid slab alignment: {self.alignment}")
+        if self.mode != "mxfp4":
+            raise ValueError(f"Unsupported slab mode: {self.mode!r}")
+        canonical = ExpertSlabLayout.for_mxfp4_glu2(
+            expert_latent_dim=self.expert_latent_dim,
+            expert_hidden_dim=self.expert_hidden_dim,
+            group_size=self.group_size,
+            bits=self.bits,
+            alignment=self.alignment,
+        )
+        if self.record_stride_bytes != canonical.record_stride_bytes or self.fields != canonical.fields:
+            raise ValueError(
+                f"Non-canonical or corrupted slab layout: stride={self.record_stride_bytes} "
+                f"(expected {canonical.record_stride_bytes}), fields={self.fields!r}"
+            )
+
     def unpack_bytes_to_numpy(self, raw: bytes | memoryview) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Zero-copy view of raw expert bytes as 4 NumPy arrays (fc1_w, fc1_s, fc2_w, fc2_s)."""
         if len(raw) < self.record_stride_bytes:
@@ -239,14 +270,29 @@ class SlabManifest:
             record_stride_bytes=int(d["record_stride_bytes"]),
             fields=tuple(ExpertFieldSpec.from_dict(x) for x in d["fields"]),
         )
+        layout.validate()
+        num_moe_layers = int(d["num_moe_layers"])
+        moe_block_indices = [int(x) for x in d["moe_block_indices"]]
+        num_experts = int(d["num_experts"])
+        layers = {str(k): str(v) for k, v in d["layers"].items()}
+        if num_experts <= 0:
+            raise ValueError(f"Invalid num_experts: {num_experts}")
+        if num_moe_layers <= 0 or len(moe_block_indices) != num_moe_layers or len(set(moe_block_indices)) != num_moe_layers:
+            raise ValueError(f"Invalid moe_block_indices ({moe_block_indices}) for num_moe_layers={num_moe_layers}")
+        expected_layer_keys = {str(b) for b in moe_block_indices}
+        if set(layers.keys()) != expected_layer_keys:
+            raise ValueError(f"Manifest layers {sorted(layers.keys())} != moe_block_indices {sorted(expected_layer_keys)}")
+        for fname in layers.values():
+            if not fname or Path(fname).name != fname or fname in (".", ".."):
+                raise ValueError(f"Invalid slab filename in manifest: {fname!r}")
         return cls(
             format=str(d["format"]),
             source_repo=str(d.get("source_repo", "")),
-            num_moe_layers=int(d["num_moe_layers"]),
-            moe_block_indices=[int(x) for x in d["moe_block_indices"]],
-            num_experts=int(d["num_experts"]),
+            num_moe_layers=num_moe_layers,
+            moe_block_indices=moe_block_indices,
+            num_experts=num_experts,
             layout=layout,
-            layers={str(k): str(v) for k, v in d["layers"].items()},
+            layers=layers,
             trunk_quant=dict(d.get("trunk_quant") or {}),
         )
 
@@ -282,38 +328,51 @@ class LayerSlabReader:
     ):
         self.path = Path(slab_path)
         self.layout = layout
-        self.num_experts = num_experts
+        self.num_experts = int(num_experts)
         self.stride = layout.record_stride_bytes
-        self.fd = os.open(str(self.path), os.O_RDONLY)
-        self.prefill_fd = os.open(str(self.path), os.O_RDONLY)
+        self.fd = -1
+        self.prefill_fd = -1
         self.nocache = False
         self.prefill_nocache = False
+        self.rdahead_disabled = False
         self._mm: mmap.mmap | None = None
         self._mm_np: np.ndarray | None = None
         self._mm_addr: int = 0
 
-        if sys.platform == "darwin":
-            for cur_fd in (self.fd, self.prefill_fd):
-                try:
-                    fcntl.fcntl(cur_fd, _DARWIN_F_RDAHEAD, 0)
-                except OSError:
-                    pass
-            try:
-                fcntl.fcntl(self.prefill_fd, _DARWIN_F_NOCACHE, 1)
-                self.prefill_nocache = True
-            except OSError:
-                self.prefill_nocache = False
-            if nocache:
-                try:
-                    fcntl.fcntl(self.fd, _DARWIN_F_NOCACHE, 1)
-                    self.nocache = True
-                except OSError:
-                    self.nocache = False
+        try:
+            self.fd = os.open(str(self.path), os.O_RDONLY)
+            self.prefill_fd = os.open(str(self.path), os.O_RDONLY)
 
-        if use_mmap and not self.nocache and self.num_experts > 0:
-            try:
-                sz = os.fstat(self.fd).st_size
-                if sz >= self.num_experts * self.stride:
+            expected_size = self.num_experts * self.stride
+            actual_size = os.fstat(self.fd).st_size
+            if actual_size != expected_size:
+                raise ValueError(
+                    f"Slab file size mismatch for {self.path}: got {actual_size} bytes, "
+                    f"expected {expected_size} ({self.num_experts} experts * {self.stride} stride)"
+                )
+
+            if sys.platform == "darwin":
+                rd_ok = True
+                for cur_fd in (self.fd, self.prefill_fd):
+                    try:
+                        fcntl.fcntl(cur_fd, _DARWIN_F_RDAHEAD, 0)
+                    except OSError:
+                        rd_ok = False
+                self.rdahead_disabled = rd_ok
+                try:
+                    fcntl.fcntl(self.prefill_fd, _DARWIN_F_NOCACHE, 1)
+                    self.prefill_nocache = True
+                except OSError:
+                    self.prefill_nocache = False
+                if nocache:
+                    try:
+                        fcntl.fcntl(self.fd, _DARWIN_F_NOCACHE, 1)
+                        self.nocache = True
+                    except OSError:
+                        self.nocache = False
+
+            if use_mmap and not self.nocache and self.num_experts > 0:
+                try:
                     mm = mmap.mmap(self.fd, 0, access=mmap.ACCESS_READ)
                     try:
                         mm.madvise(mmap.MADV_RANDOM)
@@ -323,10 +382,13 @@ class LayerSlabReader:
                     self._mm = mm
                     self._mm_np = mm_np
                     self._mm_addr = int(mm_np.ctypes.data)
-            except OSError:
-                self._mm = None
-                self._mm_np = None
-                self._mm_addr = 0
+                except OSError:
+                    self._mm = None
+                    self._mm_np = None
+                    self._mm_addr = 0
+        except Exception:
+            self.close()
+            raise
 
     def _is_resident_in_ubc(self, offset: int) -> bool:
         """Fast 2-page mincore probe (first + last page of the 16 KiB-aligned expert record)."""
@@ -428,15 +490,21 @@ class SlabStore:
         self.manifest = SlabManifest.load(self.root / "manifest.json")
         self.layout = self.manifest.layout
         self._readers: dict[int, LayerSlabReader] = {}
-        for bid_str, fname in self.manifest.layers.items():
-            bid = int(bid_str)
-            self._readers[bid] = LayerSlabReader(
-                self.root / fname,
-                self.layout,
-                self.manifest.num_experts,
-                nocache=nocache,
-                use_mmap=use_mmap,
-            )
+        try:
+            for bid_str, fname in self.manifest.layers.items():
+                bid = int(bid_str)
+                self._readers[bid] = LayerSlabReader(
+                    self.root / fname,
+                    self.layout,
+                    self.manifest.num_experts,
+                    nocache=nocache,
+                    use_mmap=use_mmap,
+                )
+        except Exception:
+            for rdr in self._readers.values():
+                rdr.close()
+            self._readers.clear()
+            raise
         self._pool = ThreadPoolExecutor(max_workers=max(1, io_workers), thread_name_prefix="slab-io")
 
     def reader(self, block_idx: int) -> LayerSlabReader:

@@ -48,9 +48,12 @@ def greedy_generate(
 
     generated: list[int] = []
     emitted_text = ""
+    decode_steps = 0
+    finish_reason = "length"
     t_dec0 = time.perf_counter()
     for step in range(max_tokens):
         if nxt == tok.eos_id:
+            finish_reason = "stop"
             break
         generated.append(nxt)
         if stream_stdout:
@@ -62,18 +65,23 @@ def greedy_generate(
                     print(delta, end="", flush=True)
         if step + 1 < max_tokens:
             out = lm(mx.array([[nxt]], dtype=mx.int32), cache=cache, logits_to_keep=1)
+            decode_steps += 1
             nxt = sample_next_token(out.logits[:, -1, :], cfg, generated)
     t_dec = time.perf_counter() - t_dec0
     if stream_stdout:
         print("", flush=True)
 
+    dec_tps = round(decode_steps / t_dec, 2) if (decode_steps > 0 and t_dec > 0.0) else 0.0
     return {
         "prompt_tokens": len(prompt_ids),
         "gen_tokens": len(generated),
+        "decode_steps": decode_steps,
+        "finish_reason": finish_reason,
+        "ttft_s": round(t_prefill, 3),
         "prefill_s": round(t_prefill, 3),
         "prefill_tok_s": round(len(prompt_ids) / max(t_prefill, 1e-4), 2),
         "decode_s": round(t_dec, 3),
-        "decode_tok_s": round(len(generated) / max(t_dec, 1e-4), 2),
+        "decode_tok_s": dec_tps,
         "peak_metal_gib": round(mx.get_peak_memory() / (1 << 30), 3),
         "active_metal_gib": round(mx.get_active_memory() / (1 << 30), 3),
         "text": tok.decode(generated),
@@ -229,14 +237,16 @@ def _run_interactive_chat(
 
 
 def main(argv: list[str] | None = None) -> None:
-    p = argparse.ArgumentParser(prog="mlx-paged-moe", description="Zero-loss 2-tier SLRU NVMe-paged MXFP4 MoE for MLX")
+    p = argparse.ArgumentParser(prog="mlx-paged-moe", description="Native-MXFP4 2-tier SLRU NVMe-paged MoE for MLX")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pk = sub.add_parser("pack", help="Repack Mistral 5 / NemoChonk MXFP4 checkpoint into aligned slabs + quantized trunk")
-    pk.add_argument("--repo", default=None, help="HuggingFace repo ID (HTTP-Range streaming by default, zero temp shard disk!)")
+    pk.add_argument("--repo", default=None, help="HuggingFace repo ID (HTTP-Range streaming by default)")
+    pk.add_argument("--revision", default=None, help="Optional HuggingFace branch/tag/commit SHA to pin")
     pk.add_argument("--src-dir", default=None, help="Already-downloaded local checkpoint directory")
     pk.add_argument("--base-url", default=None, help="Direct HTTP(S) base URL serving consolidated shards")
     pk.add_argument("--out-dir", required=True, help="Output directory for slabs/ and trunk.safetensors")
+    pk.add_argument("--force", action="store_true", help="Overwrite an existing completed pack or mismatched resume state")
     pk.add_argument("--http-range", action=argparse.BooleanOptionalAction, default=True, help="Stream shards via HTTP Range requests (default: True)")
     pk.add_argument("--http-workers", type=int, default=4, help="Parallel HTTP Range workers (default: 4)")
     pk.add_argument("--trunk-bits", type=int, default=6, choices=(0, 4, 6, 8), help="Dense trunk affine bits (0=BF16)")
@@ -259,6 +269,8 @@ def main(argv: list[str] | None = None) -> None:
     sv.add_argument("--host", default="127.0.0.1")
     sv.add_argument("--port", type=int, default=8000)
     sv.add_argument("--model-name", default=None, help="Model ID advertised by /v1/models (defaults to model dir name)")
+    sv.add_argument("--cors-origin", default=None, help="Optional Access-Control-Allow-Origin header (disabled by default)")
+    sv.add_argument("--max-queue", type=int, default=8, help="Max concurrent/queued inference requests (default: 8)")
 
     args = p.parse_args(argv)
     if args.cmd == "pack":
@@ -267,6 +279,8 @@ def main(argv: list[str] | None = None) -> None:
             src_dir=Path(args.src_dir) if args.src_dir else None,
             hf_repo=args.repo,
             base_url=args.base_url,
+            revision=args.revision,
+            force=args.force,
             http_range=args.http_range,
             http_workers=args.http_workers,
             trunk_bits=args.trunk_bits,
@@ -336,10 +350,11 @@ def main(argv: list[str] | None = None) -> None:
                 host=args.host,
                 port=args.port,
                 model_name=model_name,
-                default_temp=args.temp,
-                default_top_p=args.top_p,
+                default_sampling=sampling,
                 default_max_tokens=args.max_tokens,
                 default_thinking=args.think,
+                cors_origin=args.cors_origin,
+                max_queued_requests=args.max_queue,
             )
             print(
                 f"[serve] Loaded {model_name} in {time.perf_counter() - t_ld:.2f}s | "

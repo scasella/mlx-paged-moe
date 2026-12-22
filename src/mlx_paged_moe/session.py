@@ -248,8 +248,11 @@ class ConversationSession:
         sampling: SamplingConfig | None = None,
         stop: Sequence[str] | None = None,
         reuse_kv_cache: bool = True,
+        cancel_event: threading.Event | None = None,
     ) -> Iterator[StreamDelta]:
         """Stream generated deltas from exact `prompt_ids`, reusing GDP/KV cache on prefix match."""
+        if not prompt_ids:
+            raise ValueError("prompt_ids must be non-empty")
         cfg = sampling or SamplingConfig()
         stop_seqs = [s for s in (stop or ()) if s]
         max_stop_len = max((len(s) for s in stop_seqs), default=0)
@@ -279,74 +282,94 @@ class ConversationSession:
                 self._cached_token_ids = []
                 delta_ids = list(prompt_ids)
 
-            logits = self._prefill_chunks(delta_ids, cache)
-            self._cached_token_ids = list(prompt_ids)
-            t_prefill = time.perf_counter() - t0
-            pf_stats = aggregate_cache_stats(self.paged)
+            try:
+                logits = self._prefill_chunks(delta_ids, cache)
+                self._cached_token_ids = list(prompt_ids)
+                t_prefill = time.perf_counter() - t0
+                pf_stats = aggregate_cache_stats(self.paged)
 
-            reset_cache_stats(self.paged)
-            decoder = _IncrementalChannelDecoder(self.tok, start_in_think=False)
-            generated_ids: list[int] = []
-            pending_content = ""
-            full_content = ""
-            full_reasoning = ""
-            finish_reason = "length"
+                reset_cache_stats(self.paged)
+                decoder = _IncrementalChannelDecoder(self.tok, start_in_think=False)
+                generated_ids: list[int] = []
+                pending_content = ""
+                full_content = ""
+                full_reasoning = ""
+                finish_reason = "length"
+                decode_steps = 0
 
-            nxt = sample_next_token(logits, cfg, generated_ids)
-            t_dec0 = time.perf_counter()
+                nxt = sample_next_token(logits, cfg, generated_ids)
+                t_dec0 = time.perf_counter()
 
-            for step in range(max_tokens):
-                if nxt == self.tok.eos_id:
-                    finish_reason = "stop"
-                    break
+                for step in range(max_tokens):
+                    if cancel_event is not None and cancel_event.is_set():
+                        finish_reason = "cancelled"
+                        break
+                    if nxt == self.tok.eos_id:
+                        finish_reason = "stop"
+                        break
 
-                generated_ids.append(nxt)
-                c_delta, r_delta = decoder.push(nxt)
-                if r_delta:
-                    full_reasoning += r_delta
+                    generated_ids.append(nxt)
+                    c_delta, r_delta = decoder.push(nxt)
+                    if r_delta:
+                        full_reasoning += r_delta
 
-                hit_stop = False
-                if c_delta:
-                    if stop_seqs:
-                        pending_content += c_delta
-                        for s in stop_seqs:
-                            pos = pending_content.find(s)
-                            if pos != -1:
-                                emit_now = pending_content[:pos]
+                    hit_stop = False
+                    if c_delta:
+                        if stop_seqs:
+                            pending_content += c_delta
+                            # Resolve earliest match across ALL stop sequences (not caller order!)
+                            best_pos = -1
+                            for s in stop_seqs:
+                                pos = pending_content.find(s)
+                                if pos != -1 and (best_pos == -1 or pos < best_pos):
+                                    best_pos = pos
+                            if best_pos != -1:
+                                emit_now = pending_content[:best_pos]
                                 pending_content = ""
                                 if emit_now:
                                     full_content += emit_now
                                     yield StreamDelta(content=emit_now, reasoning=r_delta, token_id=nxt)
                                     r_delta = ""
+                                elif r_delta:
+                                    yield StreamDelta(content="", reasoning=r_delta, token_id=nxt)
+                                    r_delta = ""
                                 hit_stop = True
                                 finish_reason = "stop"
-                                break
-                        if not hit_stop and len(pending_content) > max_stop_len:
-                            safe_n = len(pending_content) - max_stop_len
-                            emit_now = pending_content[:safe_n]
-                            pending_content = pending_content[safe_n:]
-                            full_content += emit_now
-                            yield StreamDelta(content=emit_now, reasoning=r_delta, token_id=nxt)
-                        elif not hit_stop and r_delta:
-                            yield StreamDelta(content="", reasoning=r_delta, token_id=nxt)
-                    else:
-                        full_content += c_delta
-                        yield StreamDelta(content=c_delta, reasoning=r_delta, token_id=nxt)
-                elif r_delta:
-                    yield StreamDelta(content="", reasoning=r_delta, token_id=nxt)
+                            if not hit_stop and len(pending_content) > max_stop_len:
+                                safe_n = len(pending_content) - max_stop_len
+                                emit_now = pending_content[:safe_n]
+                                pending_content = pending_content[safe_n:]
+                                full_content += emit_now
+                                yield StreamDelta(content=emit_now, reasoning=r_delta, token_id=nxt)
+                            elif not hit_stop and r_delta:
+                                yield StreamDelta(content="", reasoning=r_delta, token_id=nxt)
+                        else:
+                            full_content += c_delta
+                            yield StreamDelta(content=c_delta, reasoning=r_delta, token_id=nxt)
+                    elif r_delta:
+                        yield StreamDelta(content="", reasoning=r_delta, token_id=nxt)
 
-                if hit_stop:
-                    break
+                    if hit_stop:
+                        break
 
-                # Advance GDP + DSA cache with `nxt` (always record in `_cached_token_ids`!)
-                if step + 1 < max_tokens:
-                    out = self.lm(
-                        mx.array([[nxt]], dtype=mx.int32),
-                        cache=cache,
-                        logits_to_keep=1,
-                    )
-                    self._cached_token_ids.append(nxt)
-                    nxt = sample_next_token(out.logits[:, -1, :], cfg, generated_ids)
+                    # Advance GDP + DSA cache with `nxt` (always record in `_cached_token_ids`!)
+                    if step + 1 < max_tokens:
+                        if cancel_event is not None and cancel_event.is_set():
+                            finish_reason = "cancelled"
+                            break
+                        out = self.lm(
+                            mx.array([[nxt]], dtype=mx.int32),
+                            cache=cache,
+                            logits_to_keep=1,
+                        )
+                        decode_steps += 1
+                        self._cached_token_ids.append(nxt)
+                        nxt = sample_next_token(out.logits[:, -1, :], cfg, generated_ids)
+            except BaseException:
+                # Invalidate in-place mutated GDP/KV state so a failed turn can NEVER corrupt prefix reuse!
+                self._cache = None
+                self._cached_token_ids = []
+                raise
 
             # Flush any remaining buffered content that did not match a stop string
             if pending_content:
@@ -356,15 +379,18 @@ class ConversationSession:
 
             t_dec = time.perf_counter() - t_dec0
             dec_stats = aggregate_cache_stats(self.paged)
+            dec_tps = round(decode_steps / t_dec, 2) if (decode_steps > 0 and t_dec > 0.0) else 0.0
             stats = {
                 "prompt_tokens": len(prompt_ids),
                 "prefix_reused_tokens": prefix_reused,
                 "prefill_delta_tokens": len(delta_ids),
                 "gen_tokens": len(generated_ids),
+                "decode_steps": decode_steps,
+                "ttft_s": round(t_prefill, 3),
                 "prefill_s": round(t_prefill, 3),
                 "prefill_tok_s": round(len(delta_ids) / max(t_prefill, 1e-4), 2),
                 "decode_s": round(t_dec, 3),
-                "decode_tok_s": round(len(generated_ids) / max(t_dec, 1e-4), 2),
+                "decode_tok_s": dec_tps,
                 "peak_metal_gib": round(mx.get_peak_memory() / (1 << 30), 3),
                 "active_metal_gib": round(mx.get_active_memory() / (1 << 30), 3),
                 "prefill_cache_stats": pf_stats,
