@@ -23,9 +23,23 @@ class TekkenChatTokenizer:
         self.bos_id = 1
         self.special_map: dict[str, int] = {}
         raw = json.loads(tekken_path.read_text())
-        for st in raw.get("special_tokens", []):
-            if isinstance(st, dict) and "token_str" in st and "rank" in st:
-                self.special_map[str(st["token_str"])] = int(st["rank"])
+        if not isinstance(raw, dict):
+            raise ValueError(f"{tekken_path}: tekken.json must decode to a JSON object")
+        special_tokens = raw.get("special_tokens", [])
+        if not isinstance(special_tokens, list):
+            raise ValueError(f"{tekken_path}: 'special_tokens' must be a list, got {type(special_tokens).__name__}")
+        for idx_st, st in enumerate(special_tokens):
+            if (
+                not isinstance(st, dict)
+                or not isinstance(st.get("token_str"), str)
+                or not isinstance(st.get("rank"), int)
+                or isinstance(st.get("rank"), bool)
+                or st["rank"] < 0
+            ):
+                raise ValueError(
+                    f"{tekken_path}: special_tokens[{idx_st}] must be an object with str 'token_str' and non-negative int 'rank'"
+                )
+            self.special_map[st["token_str"]] = st["rank"]
         self.think_start_id = self.special_map.get("[THINK]")
         self.think_end_id = self.special_map.get("[/THINK]")
         self.inst_id = self.special_map.get("[INST]")
@@ -44,14 +58,49 @@ class TekkenChatTokenizer:
             import base64
             import tiktoken
 
-            cfg = raw["config"]
-            n_special = int(cfg.get("default_num_special_tokens", 1000))
-            vocab_n = int(cfg["default_vocab_size"]) - n_special
-            ranks = {base64.b64decode(e["token_bytes"]): int(e["rank"]) for e in raw["vocab"][:vocab_n]}
+            cfg = raw.get("config")
+            if not isinstance(cfg, dict):
+                raise ValueError(f"{tekken_path}: 'config' must be a JSON object")
+            pattern = cfg.get("pattern")
+            if not isinstance(pattern, str) or not pattern:
+                raise ValueError(f"{tekken_path}: config.pattern must be a non-empty string")
+            raw_n_special = cfg.get("default_num_special_tokens", 1000)
+            raw_vocab_size = cfg.get("default_vocab_size")
+            if (
+                not isinstance(raw_n_special, int)
+                or isinstance(raw_n_special, bool)
+                or raw_n_special < 0
+                or not isinstance(raw_vocab_size, int)
+                or isinstance(raw_vocab_size, bool)
+                or raw_vocab_size <= 0
+                or raw_n_special > raw_vocab_size
+            ):
+                raise ValueError(
+                    f"{tekken_path}: invalid default_vocab_size={raw_vocab_size!r} / "
+                    f"default_num_special_tokens={raw_n_special!r}"
+                )
+            vocab = raw.get("vocab")
+            if not isinstance(vocab, list):
+                raise ValueError(f"{tekken_path}: 'vocab' must be a list")
+            n_special = raw_n_special
+            vocab_n = raw_vocab_size - n_special
+            if vocab_n > 0 and len(vocab) < vocab_n:
+                raise ValueError(f"{tekken_path}: vocab length {len(vocab)} < expected {vocab_n}")
+            ranks: dict[bytes, int] = {}
+            for idx_v, entry in enumerate(vocab[:vocab_n]):
+                if (
+                    not isinstance(entry, dict)
+                    or not isinstance(entry.get("token_bytes"), str)
+                    or not isinstance(entry.get("rank"), int)
+                    or isinstance(entry.get("rank"), bool)
+                    or entry["rank"] < 0
+                ):
+                    raise ValueError(f"{tekken_path}: invalid vocab[{idx_v}] entry")
+                ranks[base64.b64decode(entry["token_bytes"])] = entry["rank"]
             self._n_special = n_special
             self._impl = tiktoken.Encoding(
                 name="tekken_fallback",
-                pat_str=cfg["pattern"],
+                pat_str=pattern,
                 mergeable_ranks=ranks,
                 special_tokens={},
             )

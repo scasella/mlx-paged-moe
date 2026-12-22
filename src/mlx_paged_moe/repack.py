@@ -8,10 +8,11 @@ Converts HuggingFace `consolidated-*.safetensors` into:
 
 Supports two HuggingFace streaming modes:
   1. Direct HTTP-Range streaming (default for `--repo`): pins an immutable commit revision,
-     validates `Content-Range`, `ETag`, and exact byte counts on every chunk, skips vision/MTP
-     byte ranges completely without downloading them, and writes experts directly to
-     `layer_{bid:02d}.slab` via `pwrite_all()`. Avoids storing raw ~54 GiB source shards on disk
-     (peak disk during final trunk merge is ~53.1 GiB; final packed size is ~48.84 GiB).
+     validates `Content-Range`, `ETag`, and exact byte counts on every chunk, omits vision/MTP
+     tensors from the fetch plan (batch coalescing up to `max_gap_bytes` may read small
+     intervening gaps), and writes experts directly to `layer_{bid:02d}.slab` via `pwrite_all()`.
+     Avoids storing raw ~54 GiB source shards on disk (peak disk during final trunk merge is
+     ~53.1 GiB; final packed size is ~48.84 GiB).
   2. Shard-by-shard fallback (`http_range=False`): downloads one full shard at a time via
      `hf_hub_download`, packs it, and deletes the raw shard immediately (~+18 GiB peak overhead).
 """
@@ -28,6 +29,7 @@ import re
 import shutil
 import struct
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -47,6 +49,7 @@ from .slab import (
 )
 
 MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024  # 64 MiB safety ceiling
+_REPACK_STATE_VERSION = 4
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$")
 _SAFETENSORS_DTYPE_BYTES: dict[str, int] = {
     "BOOL": 1,
@@ -627,15 +630,15 @@ def _quantize_trunk_tensor_mlx(
     }
 
 
-def _expected_trunk_specs(
+def _expected_trunk_plan(
     params: dict[str, Any],
     *,
     trunk_bits: int,
     embed_bits: int,
     lm_head_bits: int,
     group_size: int,
-) -> dict[str, tuple[tuple[int, ...], tuple[mx.Dtype, ...]]]:
-    """Derive exact expected trunk safetensors keys, shapes, and allowed dtypes with zero weight materialization."""
+) -> tuple[dict[str, tuple[tuple[int, ...], tuple[mx.Dtype, ...]]], set[str]]:
+    """Derive exact expected trunk specs (post-quant) and base mapped keys (pre-quant)."""
     from mlx.utils import tree_flatten
     from mlx_vlm.models.mistral5.config import ModelConfig, from_consolidated
     from mlx_vlm.models.mistral5.language import LanguageModel
@@ -650,7 +653,9 @@ def _expected_trunk_specs(
 
     float_dtypes = (mx.bfloat16, mx.float16, mx.float32)
     expected: dict[str, tuple[tuple[int, ...], tuple[mx.Dtype, ...]]] = {}
+    base_keys: set[str] = set()
     for k, arr in tree_flatten(lm.parameters()):
+        base_keys.add(k)
         shape = tuple(int(d) for d in arr.shape)
         bits = _trunk_quant_bits(
             k,
@@ -670,7 +675,70 @@ def _expected_trunk_specs(
             expected[f"{prefix}.weight"] = ((shape[0], packed_cols), (mx.uint32,))
             expected[f"{prefix}.scales"] = ((shape[0], groups), float_dtypes)
             expected[f"{prefix}.biases"] = ((shape[0], groups), float_dtypes)
+    return expected, base_keys
+
+
+def _expected_trunk_specs(
+    params: dict[str, Any],
+    *,
+    trunk_bits: int,
+    embed_bits: int,
+    lm_head_bits: int,
+    group_size: int,
+) -> dict[str, tuple[tuple[int, ...], tuple[mx.Dtype, ...]]]:
+    """Derive exact expected trunk safetensors keys, shapes, and allowed dtypes with zero weight materialization."""
+    expected, _ = _expected_trunk_plan(
+        params,
+        trunk_bits=trunk_bits,
+        embed_bits=embed_bits,
+        lm_head_bits=lm_head_bits,
+        group_size=group_size,
+    )
     return expected
+
+
+def _validate_tekken_metadata(tekken_bytes: bytes, tekken_obj: Any) -> None:
+    """Strictly validate tekken.json schema and verify TekkenChatTokenizer initializes cleanly."""
+    if not isinstance(tekken_obj, dict):
+        raise ValueError("tekken.json must decode to a JSON object")
+    cfg = tekken_obj.get("config")
+    if not isinstance(cfg, dict):
+        raise ValueError("tekken.json must contain a 'config' JSON object")
+    vocab_size = _require_strict_int(cfg.get("default_vocab_size"), "tekken.config.default_vocab_size")
+    if vocab_size <= 0:
+        raise ValueError(f"tekken.config.default_vocab_size must be > 0, got {vocab_size}")
+    if "default_num_special_tokens" in cfg:
+        n_special = _require_strict_int(
+            cfg.get("default_num_special_tokens"), "tekken.config.default_num_special_tokens"
+        )
+        if n_special < 0 or n_special > vocab_size:
+            raise ValueError(
+                f"tekken.config.default_num_special_tokens ({n_special}) out of range [0, {vocab_size}]"
+            )
+    pattern = cfg.get("pattern")
+    if not isinstance(pattern, str) or not pattern:
+        raise ValueError("tekken.config.pattern must be a non-empty string")
+    if "special_tokens" in tekken_obj:
+        special_tokens = tekken_obj["special_tokens"]
+        if not isinstance(special_tokens, list):
+            raise ValueError(
+                f"tekken.json 'special_tokens' must be a list, got {type(special_tokens).__name__}"
+            )
+        for idx_st, st in enumerate(special_tokens):
+            if not isinstance(st, dict) or not isinstance(st.get("token_str"), str):
+                raise ValueError(f"tekken.json special_tokens[{idx_st}] must be an object with str 'token_str'")
+            rank = _require_strict_int(st.get("rank"), f"tekken.special_tokens[{idx_st}].rank")
+            if rank < 0:
+                raise ValueError(f"tekken.json special_tokens[{idx_st}].rank must be >= 0, got {rank}")
+    if not isinstance(tekken_obj.get("vocab"), list):
+        raise ValueError("tekken.json 'vocab' must be a list")
+
+    from .session import TekkenChatTokenizer
+
+    with tempfile.TemporaryDirectory(prefix="mlx_paged_tok_") as td:
+        tmp_tok = Path(td) / "tekken.json"
+        tmp_tok.write_bytes(tekken_bytes)
+        TekkenChatTokenizer(tmp_tok)
 
 
 def _map_non_expert_key(raw_key: str, slot_to_block: dict[int, str]) -> str | None:
@@ -683,7 +751,10 @@ def _map_non_expert_key(raw_key: str, slot_to_block: dict[int, str]) -> str | No
         return f"model.{raw_key}"
     if not raw_key.startswith("layers."):
         return None
-    _, slot_s, rest = raw_key.split(".", 2)
+    parts = raw_key.split(".", 2)
+    if len(parts) != 3:
+        raise ValueError(f"Malformed layer tensor key: {raw_key!r}")
+    _, slot_s, rest = parts
     slot = int(slot_s)
     if slot not in slot_to_block:
         return None
@@ -846,7 +917,6 @@ def repack_mistral5_mxfp4(
             fetched_meta[fn] = r.content
     elif hf_repo is not None:
         from huggingface_hub import hf_hub_download
-        import tempfile
 
         with tempfile.TemporaryDirectory(prefix="mlx_paged_meta_") as mtd:
             for fn in meta_files:
@@ -862,22 +932,43 @@ def repack_mistral5_mxfp4(
                 raise FileNotFoundError(f"Required metadata file missing in {src_dir}: {fn}")
             fetched_meta[fn] = src_f.read_bytes()
 
+    # 2. Validate ALL metadata (params, tekken tokenizer, index entries & complete coverage)
+    #    BEFORE deleting or modifying any existing live pack on disk under --force!
     params = json.loads(fetched_meta["params.json"].decode("utf-8"))
     if not isinstance(params, dict):
         raise ValueError("params.json must decode to a JSON object")
     tekken_obj = json.loads(fetched_meta["tekken.json"].decode("utf-8"))
-    if not isinstance(tekken_obj, dict):
-        raise ValueError("tekken.json must decode to a JSON object")
+    _validate_tekken_metadata(fetched_meta["tekken.json"], tekken_obj)
+
     index = json.loads(fetched_meta["consolidated.safetensors.index.json"].decode("utf-8"))
     if not isinstance(index, dict) or not isinstance(index.get("weight_map"), dict) or not index["weight_map"]:
         raise ValueError("consolidated.safetensors.index.json must contain a non-empty weight_map object")
-    weight_map: dict[str, str] = index["weight_map"]
+    raw_weight_map: dict[Any, Any] = index["weight_map"]
+    weight_map: dict[str, str] = {}
+    for raw_k, raw_sh in raw_weight_map.items():
+        if not isinstance(raw_k, str) or not raw_k:
+            raise ValueError(f"Invalid tensor key in index weight_map: {raw_k!r}")
+        if not isinstance(raw_sh, str) or not raw_sh:
+            raise ValueError(
+                f"Invalid shard reference for tensor {raw_k!r} in index weight_map: "
+                f"expected non-empty string, got {type(raw_sh).__name__}"
+            )
+        sh_path_obj = Path(raw_sh)
+        if sh_path_obj.is_absolute() or ".." in sh_path_obj.parts or "\\" in raw_sh:
+            raise ValueError(f"Unsafe shard path for tensor {raw_k!r} in index weight_map: {raw_sh!r}")
+        weight_map[raw_k] = raw_sh
 
-    moe = params["moe"]
-    num_experts = int(moe["num_experts"])
+    moe = params.get("moe")
+    if not isinstance(moe, dict):
+        raise ValueError("params.json must contain a 'moe' object")
+    num_experts = _require_strict_int(moe.get("num_experts"), "params.moe.num_experts")
+    if num_experts <= 0:
+        raise ValueError(f"params.moe.num_experts must be > 0, got {num_experts}")
+    expert_latent_dim = _require_strict_int(moe.get("expert_latent_dim"), "params.moe.expert_latent_dim")
+    expert_hidden_dim = _require_strict_int(moe.get("expert_hidden_dim"), "params.moe.expert_hidden_dim")
     layout = ExpertSlabLayout.for_mxfp4_glu2(
-        expert_latent_dim=int(moe["expert_latent_dim"]),
-        expert_hidden_dim=int(moe["expert_hidden_dim"]),
+        expert_latent_dim=expert_latent_dim,
+        expert_hidden_dim=expert_hidden_dim,
         group_size=32,
         bits=4,
         alignment=alignment,
@@ -890,60 +981,17 @@ def repack_mistral5_mxfp4(
         "lm_head_bits": lm_head_bits,
     }
 
-    # Validate complete layer geometry & model config BEFORE deleting any existing live pack under --force!
-    blocks = _parse_hybrid_blocks(params["hybrid_layer_pattern"])
-    expected_trunk_specs = _expected_trunk_specs(
+    hybrid_pattern = params.get("hybrid_layer_pattern")
+    if not isinstance(hybrid_pattern, str) or not hybrid_pattern:
+        raise ValueError("params.json must contain a non-empty string 'hybrid_layer_pattern'")
+    blocks = _parse_hybrid_blocks(hybrid_pattern)
+    expected_trunk_specs, expected_base_trunk_keys = _expected_trunk_plan(
         params,
         trunk_bits=trunk_bits,
         embed_bits=embed_bits,
         lm_head_bits=lm_head_bits,
         group_size=group_size,
     )
-
-    source_id = hf_repo or base_url or str(Path(src_dir).resolve())  # type: ignore[arg-type]
-    pack_fingerprint = _build_pack_fingerprint(
-        source_id=source_id,
-        revision=pinned_revision,
-        params_bytes=fetched_meta["params.json"],
-        tekken_bytes=fetched_meta["tekken.json"],
-        index_bytes=fetched_meta["consolidated.safetensors.index.json"],
-        layout=layout,
-        trunk_quant=trunk_quant,
-    )
-
-    # Now that ALL three metadata files and model geometry are validated, invalidate prior completed pack if force=True
-    slabs_dir.mkdir(parents=True, exist_ok=True)
-    if had_completed_manifest and force:
-        manifest_path.unlink(missing_ok=True)
-        state_path.unlink(missing_ok=True)
-        if trunk_parts_dir.exists():
-            shutil.rmtree(trunk_parts_dir)
-        (out / "trunk.safetensors").unlink(missing_ok=True)
-
-    # Validate or initialize resumable state against immutable fingerprint
-    if state_path.exists():
-        state = json.loads(state_path.read_text())
-        if state.get("fingerprint") != pack_fingerprint:
-            if not force:
-                raise ValueError(
-                    f"Existing incomplete pack state in {state_path} does not match current source/revision/config "
-                    "(fingerprint mismatch). Use a clean --out-dir or pass --force."
-                )
-            state = {"version": 3, "fingerprint": pack_fingerprint, "shards": {}}
-            if trunk_parts_dir.exists():
-                shutil.rmtree(trunk_parts_dir)
-    else:
-        state = {"version": 3, "fingerprint": pack_fingerprint, "shards": {}}
-
-    # Write verified metadata files atomically
-    for fn, content in fetched_meta.items():
-        dst = out / fn
-        tmp_m = dst.with_suffix(dst.suffix + ".tmp")
-        with open(tmp_m, "wb") as fh:
-            fh.write(content)
-            fh.flush()
-            os.fsync(fh.fileno())
-        tmp_m.replace(dst)
 
     slot_to_block: dict[int, str] = {}
     raw_moe_slot_to_bid: dict[int, int] = {}
@@ -960,219 +1008,381 @@ def repack_mistral5_mxfp4(
             if ffn == "E":
                 raw_moe_slot_to_bid[raw_i] = bid
                 moe_block_indices.append(bid)
+    if not moe_block_indices:
+        raise ValueError("params.hybrid_layer_pattern contains no MoE ('E') layers")
 
-    # Group relevant text-only keys by shard
+    # Group relevant text-only keys by shard & verify complete index coverage BEFORE --force invalidation!
     shard_to_keys: dict[str, list[str]] = {}
+    indexed_expert_fields: set[tuple[int, int, str]] = set()
+    indexed_non_expert_keys: set[str] = set()
     for k, sh in weight_map.items():
         if k.startswith(_SKIP_PREFIXES):
             continue
         shard_to_keys.setdefault(sh, []).append(k)
+        m = _EXPERT_RE.match(k)
+        if m is not None:
+            raw_slot = int(m.group(1))
+            exp_id = int(m.group(2))
+            proj = m.group(3)
+            kind = m.group(4)
+            if raw_slot not in raw_moe_slot_to_bid:
+                raise ValueError(f"Index contains expert key for non-MoE raw layer slot: {k}")
+            if exp_id < 0 or exp_id >= num_experts:
+                raise ValueError(f"Index contains out-of-range expert_id {exp_id} for key {k}")
+            field, _ = expert_src_specs[(proj, kind)]
+            indexed_expert_fields.add((raw_moe_slot_to_bid[raw_slot], exp_id, field.name))
+        else:
+            indexed_non_expert_keys.add(k)
 
-    # Open all layer slab files with F_NOCACHE; track pre-existing sizes BEFORE extending so truncated slabs are detected!
+    expected_expert_fields = {
+        (bid, exp_id, field.name)
+        for bid in moe_block_indices
+        for exp_id in range(num_experts)
+        for field in layout.fields
+    }
+    missing_indexed_experts = sorted(expected_expert_fields - indexed_expert_fields)
+    if missing_indexed_experts:
+        raise ValueError(
+            f"Incomplete MXFP4 expert pack in index: missing {len(missing_indexed_experts)} of "
+            f"{len(expected_expert_fields)} required expert tensors (first 5: {missing_indexed_experts[:5]})"
+        )
+
+    orphan_qscales = sorted(
+        k
+        for k in indexed_non_expert_keys
+        if k.endswith(".qscale_weight") and (k[: -len("qscale_weight")] + "weight") not in indexed_non_expert_keys
+    )
+    if orphan_qscales:
+        raise ValueError(
+            f"Index contains orphan qscale_weight keys without matching weight tensors: {orphan_qscales[:5]}"
+        )
+
+    gdp_hold: set[str] = set()
+    indexed_base_trunk_keys: set[str] = set()
+    for raw_i, (_bid, blk_pref) in gdp_block_raw_slots.items():
+        src_p = f"layers.{raw_i}.attention."
+        qkv_keys = [f"{src_p}w{p}.weight" for p in "qkv"]
+        conv_keys = [f"{src_p}{p}_conv1d.weight" for p in "qkv"]
+        gdp_hold.update(qkv_keys)
+        gdp_hold.update(conv_keys)
+        if all(k in indexed_non_expert_keys for k in qkv_keys):
+            indexed_base_trunk_keys.add(f"{blk_pref}attention.qkv.weight")
+        if all(k in indexed_non_expert_keys for k in conv_keys):
+            indexed_base_trunk_keys.add(f"{blk_pref}attention.conv.weight")
+
+    for raw_k in indexed_non_expert_keys:
+        if raw_k.endswith(".qscale_weight") or raw_k in gdp_hold:
+            continue
+        mapped = _map_non_expert_key(raw_k, slot_to_block)
+        if mapped is not None:
+            indexed_base_trunk_keys.add(mapped)
+
+    missing_indexed_trunk = sorted(expected_base_trunk_keys - indexed_base_trunk_keys)
+    extra_indexed_trunk = sorted(indexed_base_trunk_keys - expected_base_trunk_keys)
+    if missing_indexed_trunk or extra_indexed_trunk:
+        raise ValueError(
+            f"Incomplete or mismatched trunk weights in index: missing={len(missing_indexed_trunk)} "
+            f"({missing_indexed_trunk[:5]}), extra={len(extra_indexed_trunk)} ({extra_indexed_trunk[:5]})"
+        )
+
+    source_id = hf_repo or base_url or str(Path(src_dir).resolve())  # type: ignore[arg-type]
+    pack_fingerprint = _build_pack_fingerprint(
+        source_id=source_id,
+        revision=pinned_revision,
+        params_bytes=fetched_meta["params.json"],
+        tekken_bytes=fetched_meta["tekken.json"],
+        index_bytes=fetched_meta["consolidated.safetensors.index.json"],
+        layout=layout,
+        trunk_quant=trunk_quant,
+    )
+
+    # Now that ALL metadata, tokenizer structure, and complete index coverage are validated,
+    # invalidate any prior completed pack if force=True.
+    slabs_dir.mkdir(parents=True, exist_ok=True)
+    if had_completed_manifest and force:
+        manifest_path.unlink(missing_ok=True)
+        state_path.unlink(missing_ok=True)
+        if trunk_parts_dir.exists():
+            shutil.rmtree(trunk_parts_dir)
+        (out / "trunk.safetensors").unlink(missing_ok=True)
+
+    # Validate or initialize resumable state against immutable fingerprint + current state schema version
+    if state_path.exists():
+        try:
+            state = json.loads(state_path.read_text())
+        except Exception as exc:
+            if not force:
+                raise ValueError(
+                    f"Existing incomplete pack state in {state_path} is unreadable ({exc}). "
+                    "Use a clean --out-dir or pass --force."
+                ) from exc
+            state = None
+        if not isinstance(state, dict) or state.get("fingerprint") != pack_fingerprint:
+            if not force:
+                raise ValueError(
+                    f"Existing incomplete pack state in {state_path} does not match current source/revision/config "
+                    "(fingerprint mismatch). Use a clean --out-dir or pass --force."
+                )
+            state = {"version": _REPACK_STATE_VERSION, "fingerprint": pack_fingerprint, "shards": {}}
+            if trunk_parts_dir.exists():
+                shutil.rmtree(trunk_parts_dir)
+            state_path.unlink(missing_ok=True)
+        elif state.get("version") != _REPACK_STATE_VERSION or not isinstance(state.get("shards"), dict):
+            print(
+                f"[repack] Legacy or unsupported resume state (version={state.get('version')!r}, "
+                f"expected {_REPACK_STATE_VERSION}); invalidating cached shards and re-packing cleanly from shard 1.",
+                flush=True,
+            )
+            state = {"version": _REPACK_STATE_VERSION, "fingerprint": pack_fingerprint, "shards": {}}
+            if trunk_parts_dir.exists():
+                shutil.rmtree(trunk_parts_dir)
+            _atomic_write_text(state_path, json.dumps(state, indent=2))
+    else:
+        state = {"version": _REPACK_STATE_VERSION, "fingerprint": pack_fingerprint, "shards": {}}
+
+    # Write verified metadata files atomically
+    for fn, content in fetched_meta.items():
+        dst = out / fn
+        tmp_m = dst.with_suffix(dst.suffix + ".tmp")
+        with open(tmp_m, "wb") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        tmp_m.replace(dst)
+
+    # Open all layer slab files with F_NOCACHE inside try/finally so ANY subsequent failure
+    # (including ftruncate, resume verification, or pruning-state writes) NEVER leaks descriptors!
     layer_files: dict[str, str] = {}
     slab_fds: dict[int, int] = {}
     expected_slab_bytes = num_experts * layout.record_stride_bytes
     slab_size_valid: dict[int, bool] = {}
-    for bid in moe_block_indices:
-        fname = f"layer_{bid:02d}.slab"
-        layer_files[str(bid)] = fname
-        fpath = slabs_dir / fname
-        existed = fpath.exists()
-        prev_size = fpath.stat().st_size if existed else 0
-        slab_size_valid[bid] = existed and (prev_size == expected_slab_bytes)
-        fd = os.open(str(fpath), os.O_RDWR | os.O_CREAT, 0o644)
-        if sys.platform == "darwin":
-            try:
-                fcntl.fcntl(fd, _DARWIN_F_NOCACHE, 1)
-            except OSError:
-                pass
-        if prev_size != expected_slab_bytes:
-            os.ftruncate(fd, expected_slab_bytes)
-        slab_fds[bid] = fd
-
-    trunk_parts_dir.mkdir(exist_ok=True)
     t_total = time.perf_counter()
     use_http_range = (base_url is not None) or (hf_repo is not None and http_range)
 
-    # Track written expert fields across ALL shards to guarantee 100% expert coverage
-    written_expert_fields: set[tuple[int, int, str]] = set()
-    # Cross-shard dense tensors (weights awaiting qscale_weight, orphan qscales, or partial GDP projections)
-    pending_dense: dict[str, mx.array] = {}
-    shards_state: dict[str, Any] = dict(state.get("shards") or {})
+    try:
+        for bid in moe_block_indices:
+            fname = f"layer_{bid:02d}.slab"
+            layer_files[str(bid)] = fname
+            fpath = slabs_dir / fname
+            existed = fpath.exists()
+            prev_size = fpath.stat().st_size if existed else 0
+            slab_size_valid[bid] = existed and (prev_size == expected_slab_bytes)
+            fd = os.open(str(fpath), os.O_RDWR | os.O_CREAT, 0o644)
+            slab_fds[bid] = fd
+            if sys.platform == "darwin":
+                try:
+                    fcntl.fcntl(fd, _DARWIN_F_NOCACHE, 1)
+                except OSError:
+                    pass
+            if prev_size != expected_slab_bytes:
+                os.ftruncate(fd, expected_slab_bytes)
 
-    # Verify any previously completed shards strictly against source identity + on-disk slab bytes + part + pending snapshot!
-    verified_completed: set[str] = set()
-    last_verified_rec: dict[str, Any] | None = None
-    sorted_shards = sorted(shard_to_keys)
-    prefix_intact = True
-    for sh_idx, sh_name in enumerate(sorted_shards):
-        rec = shards_state.get(sh_name)
-        part_path = trunk_parts_dir / f"part_{sh_idx:03d}.safetensors"
-        if not prefix_intact or not isinstance(rec, dict) or not part_path.exists():
-            prefix_intact = False
-            continue
-        spans = rec.get("slab_spans") or []
-        touched_bids = {int(sp[0]) for sp in spans}
-        try:
-            # Verify source shard identity has NOT changed since it was packed!
-            if src_dir is not None:
-                src_sh = Path(src_dir) / sh_name
-                if not src_sh.exists() or _sha256_file(src_sh) != rec.get("source_sha256"):
-                    raise ValueError("local source shard changed on disk")
-            elif base_url is not None:
-                rec_etag = rec.get("source_etag")
-                rec_size = rec.get("source_size")
-                if not rec_etag or rec_size is None:
-                    raise ValueError("direct URL lacks stable ETag/size identity; cannot safely skip")
-                cur_etag, cur_size = _probe_url_identity(f"{base_url.rstrip('/')}/{sh_name}", {})
-                if cur_etag != rec_etag or cur_size != rec_size:
-                    raise ValueError("direct URL shard ETag/size changed")
+        trunk_parts_dir.mkdir(exist_ok=True)
 
-            if any(not slab_size_valid.get(b, False) for b in touched_bids):
-                raise ValueError("slab size invalid before resume")
-            if _sha256_file(part_path) != rec.get("part_sha256"):
-                raise ValueError("trunk part checksum mismatch")
-            if _hash_slab_spans(slab_fds, spans) != rec.get("slab_sha256"):
-                raise ValueError("slab byte checksum mismatch")
-            pend_name = rec.get("pending_file")
-            if pend_name is not None:
-                pend_p = trunk_parts_dir / str(pend_name)
-                if not pend_p.exists() or _sha256_file(pend_p) != rec.get("pending_sha256"):
-                    raise ValueError("pending cross-shard snapshot missing or checksum mismatch")
-            verified_completed.add(sh_name)
-            last_verified_rec = rec
-            for bid_f, eid_f, fname_f in rec.get("expert_fields") or []:
-                written_expert_fields.add((int(bid_f), int(eid_f), str(fname_f)))
-        except Exception as exc:
-            print(
-                f"[repack] Resume integrity check failed for shard {sh_name} ({exc}); will re-pack from shard {sh_idx + 1}.",
-                flush=True,
-            )
-            prefix_intact = False
+        # Track written expert fields across ALL shards to guarantee 100% expert coverage
+        written_expert_fields: set[tuple[int, int, str]] = set()
+        # Cross-shard dense tensors (weights awaiting qscale_weight, orphan qscales, or partial GDP projections)
+        pending_dense: dict[str, mx.array] = {}
+        shards_state: dict[str, Any] = dict(state.get("shards") or {})
 
-    # Prune ANY invalidated downstream shard records & stale artifacts so repeated resume NEVER resurrects stale shards!
-    if set(shards_state.keys()) != verified_completed:
-        shards_state = {k: v for k, v in shards_state.items() if k in verified_completed}
+        # Verify any previously completed shards strictly against source identity, incoming pending chain,
+        # on-disk slab bytes, trunk part, and outgoing pending snapshot!
+        verified_completed: set[str] = set()
+        last_verified_rec: dict[str, Any] | None = None
+        expected_in_pend_file: str | None = None
+        expected_in_pend_sha: str | None = None
+        sorted_shards = sorted(shard_to_keys)
+        prefix_intact = True
         for sh_idx, sh_name in enumerate(sorted_shards):
-            if sh_name not in verified_completed:
-                (trunk_parts_dir / f"part_{sh_idx:03d}.safetensors").unlink(missing_ok=True)
-                (trunk_parts_dir / f"pending_{sh_idx:03d}.safetensors").unlink(missing_ok=True)
-        if state_path.exists():
-            _atomic_write_text(
-                state_path,
-                json.dumps({"version": 3, "fingerprint": pack_fingerprint, "shards": shards_state}, indent=2),
-            )
+            rec = shards_state.get(sh_name)
+            part_path = trunk_parts_dir / f"part_{sh_idx:03d}.safetensors"
+            if not prefix_intact or not isinstance(rec, dict) or not part_path.exists():
+                prefix_intact = False
+                continue
+            spans = rec.get("slab_spans") or []
+            touched_bids = {int(sp[0]) for sp in spans}
+            try:
+                # Verify incoming cross-shard pending snapshot chain matches previous verified shard!
+                if (
+                    rec.get("input_pending_file") != expected_in_pend_file
+                    or rec.get("input_pending_sha256") != expected_in_pend_sha
+                ):
+                    raise ValueError("incoming cross-shard pending chain mismatch")
 
-    if last_verified_rec is not None and last_verified_rec.get("pending_file") is not None:
-        loaded_pend = mx.load(str(trunk_parts_dir / str(last_verified_rec["pending_file"])))
-        for pk, pv in loaded_pend.items():
-            if pk != "_empty":
-                pending_dense[pk] = pv
+                # Verify source shard identity has NOT changed since it was packed!
+                if src_dir is not None:
+                    src_sh = Path(src_dir) / sh_name
+                    if not src_sh.exists() or _sha256_file(src_sh) != rec.get("source_sha256"):
+                        raise ValueError("local source shard changed on disk")
+                elif base_url is not None:
+                    rec_etag = rec.get("source_etag")
+                    rec_size = rec.get("source_size")
+                    if not rec_etag or rec_size is None:
+                        raise ValueError("direct URL lacks stable ETag/size identity; cannot safely skip")
+                    cur_etag, cur_size = _probe_url_identity(f"{base_url.rstrip('/')}/{sh_name}", {})
+                    if cur_etag != rec_etag or cur_size != rec_size:
+                        raise ValueError("direct URL shard ETag/size changed")
 
-    # Only weights whose qscale_weight is still pending (in unverified shards or pending_dense) await FP8 scaling
-    weights_needing_qscale: set[str] = {
-        k[: -len("qscale_weight")] + "weight"
-        for sh_n, sh_keys in shard_to_keys.items()
-        if sh_n not in verified_completed
-        for k in sh_keys
-        if k.endswith(".qscale_weight")
-    }
-    for pk in pending_dense:
-        if pk.endswith(".qscale_weight"):
-            weights_needing_qscale.add(pk[: -len("qscale_weight")] + "weight")
+                if any(not slab_size_valid.get(b, False) for b in touched_bids):
+                    raise ValueError("slab size invalid before resume")
+                if _sha256_file(part_path) != rec.get("part_sha256"):
+                    raise ValueError("trunk part checksum mismatch")
+                if _hash_slab_spans(slab_fds, spans) != rec.get("slab_sha256"):
+                    raise ValueError("slab byte checksum mismatch")
+                pend_name = rec.get("pending_file")
+                pend_sha = rec.get("pending_sha256")
+                if pend_name is None:
+                    if pend_sha is not None:
+                        raise ValueError("unexpected pending_sha256 without pending_file")
+                else:
+                    expected_pend_name = f"pending_{sh_idx:03d}.safetensors"
+                    if pend_name != expected_pend_name:
+                        raise ValueError(f"unexpected pending_file {pend_name!r} != {expected_pend_name!r}")
+                    pend_p = trunk_parts_dir / pend_name
+                    if not pend_p.exists() or _sha256_file(pend_p) != pend_sha:
+                        raise ValueError("pending cross-shard snapshot missing or checksum mismatch")
+                verified_completed.add(sh_name)
+                last_verified_rec = rec
+                expected_in_pend_file = pend_name
+                expected_in_pend_sha = pend_sha
+                for bid_f, eid_f, fname_f in rec.get("expert_fields") or []:
+                    written_expert_fields.add((int(bid_f), int(eid_f), str(fname_f)))
+            except Exception as exc:
+                print(
+                    f"[repack] Resume integrity check failed for shard {sh_name} ({exc}); will re-pack from shard {sh_idx + 1}.",
+                    flush=True,
+                )
+                prefix_intact = False
 
-    def _emit_ready_dense(
-        raw_dense: dict[str, mx.array],
-        packed_part: dict[str, mx.array],
-    ) -> None:
-        # 1. Apply any FP8 block scales whose matching weight is now available
-        for qk in [k for k in list(raw_dense.keys()) if k.endswith(".qscale_weight")]:
-            wk = qk[: -len("qscale_weight")] + "weight"
-            if wk in raw_dense:
-                raw_dense[wk] = _round_fp8_mlx(raw_dense[wk], raw_dense.pop(qk))
-                weights_needing_qscale.discard(wk)
+        # Prune ANY invalidated downstream shard records & stray/stale artifacts so repeated resume NEVER resurrects stale shards!
+        valid_part_names = {
+            f"part_{sh_idx:03d}.safetensors"
+            for sh_idx, sh_name in enumerate(sorted_shards)
+            if sh_name in verified_completed
+        }
+        valid_pend_names = {
+            str(shards_state[sh_name]["pending_file"])
+            for sh_name in verified_completed
+            if shards_state[sh_name].get("pending_file") is not None
+        }
+        for stale_p in trunk_parts_dir.glob("*.safetensors"):
+            if stale_p.name not in valid_part_names and stale_p.name not in valid_pend_names:
+                stale_p.unlink(missing_ok=True)
+        if set(shards_state.keys()) != verified_completed:
+            shards_state = {k: v for k, v in shards_state.items() if k in verified_completed}
+            if state_path.exists():
+                _atomic_write_text(
+                    state_path,
+                    json.dumps(
+                        {"version": _REPACK_STATE_VERSION, "fingerprint": pack_fingerprint, "shards": shards_state},
+                        indent=2,
+                    ),
+                )
 
-        # 2. Fuse GDP qkv.weight & conv.weight once all 3 projections are present AND FP8-scaled
-        for raw_i, (_bid, blk_pref) in gdp_block_raw_slots.items():
-            src_p = f"layers.{raw_i}.attention."
-            qkv_keys = [f"{src_p}w{p}.weight" for p in "qkv"]
-            if all(k in raw_dense and k not in weights_needing_qscale for k in qkv_keys):
-                qkv_w = mx.concatenate([raw_dense.pop(k) for k in qkv_keys], axis=0)
+        if last_verified_rec is not None and last_verified_rec.get("pending_file") is not None:
+            loaded_pend = mx.load(str(trunk_parts_dir / str(last_verified_rec["pending_file"])))
+            for pk, pv in loaded_pend.items():
+                if pk != "_empty":
+                    pending_dense[pk] = pv
+
+        # Only weights whose qscale_weight is still pending (in unverified shards or pending_dense) await FP8 scaling
+        weights_needing_qscale: set[str] = {
+            k[: -len("qscale_weight")] + "weight"
+            for sh_n, sh_keys in shard_to_keys.items()
+            if sh_n not in verified_completed
+            for k in sh_keys
+            if k.endswith(".qscale_weight")
+        }
+        for pk in pending_dense:
+            if pk.endswith(".qscale_weight"):
+                weights_needing_qscale.add(pk[: -len("qscale_weight")] + "weight")
+
+        def _emit_ready_dense(
+            raw_dense: dict[str, mx.array],
+            packed_part: dict[str, mx.array],
+        ) -> None:
+            # 1. Apply any FP8 block scales whose matching weight is now available
+            for qk in [k for k in list(raw_dense.keys()) if k.endswith(".qscale_weight")]:
+                wk = qk[: -len("qscale_weight")] + "weight"
+                if wk in raw_dense:
+                    raw_dense[wk] = _round_fp8_mlx(raw_dense[wk], raw_dense.pop(qk))
+                    weights_needing_qscale.discard(wk)
+
+            # 2. Fuse GDP qkv.weight & conv.weight once all 3 projections are present AND FP8-scaled
+            for raw_i, (_bid, blk_pref) in gdp_block_raw_slots.items():
+                src_p = f"layers.{raw_i}.attention."
+                qkv_keys = [f"{src_p}w{p}.weight" for p in "qkv"]
+                if all(k in raw_dense and k not in weights_needing_qscale for k in qkv_keys):
+                    qkv_w = mx.concatenate([raw_dense.pop(k) for k in qkv_keys], axis=0)
+                    packed_part.update(
+                        _quantize_trunk_tensor_mlx(
+                            f"{blk_pref}attention.qkv.weight",
+                            qkv_w,
+                            trunk_bits=trunk_bits,
+                            embed_bits=embed_bits,
+                            lm_head_bits=lm_head_bits,
+                            group_size=group_size,
+                        )
+                    )
+                conv_keys = [f"{src_p}{p}_conv1d.weight" for p in "qkv"]
+                if all(k in raw_dense and k not in weights_needing_qscale for k in conv_keys):
+                    conv_w = mx.concatenate([raw_dense.pop(k) for k in conv_keys], axis=0)[..., None]
+                    packed_part[f"{blk_pref}attention.conv.weight"] = conv_w
+
+            # 3. Hold back any weight still awaiting qscale_weight or GDP fusion siblings
+            for raw_k in list(raw_dense.keys()):
+                if raw_k.endswith(".qscale_weight") or raw_k in weights_needing_qscale or raw_k in gdp_hold:
+                    continue
+                val = raw_dense.pop(raw_k)
+                mapped = _map_non_expert_key(raw_k, slot_to_block)
+                if mapped is None:
+                    continue
                 packed_part.update(
                     _quantize_trunk_tensor_mlx(
-                        f"{blk_pref}attention.qkv.weight",
-                        qkv_w,
+                        mapped,
+                        val,
                         trunk_bits=trunk_bits,
                         embed_bits=embed_bits,
                         lm_head_bits=lm_head_bits,
                         group_size=group_size,
                     )
                 )
-            conv_keys = [f"{src_p}{p}_conv1d.weight" for p in "qkv"]
-            if all(k in raw_dense and k not in weights_needing_qscale for k in conv_keys):
-                conv_w = mx.concatenate([raw_dense.pop(k) for k in conv_keys], axis=0)[..., None]
-                packed_part[f"{blk_pref}attention.conv.weight"] = conv_w
 
-        # 3. Hold back any weight still awaiting qscale_weight or GDP fusion siblings
-        gdp_hold: set[str] = set()
-        for raw_i in gdp_block_raw_slots:
-            src_p = f"layers.{raw_i}.attention."
-            for p in "qkv":
-                gdp_hold.add(f"{src_p}w{p}.weight")
-                gdp_hold.add(f"{src_p}{p}_conv1d.weight")
-
-        for raw_k in list(raw_dense.keys()):
-            if raw_k.endswith(".qscale_weight") or raw_k in weights_needing_qscale or raw_k in gdp_hold:
-                continue
-            val = raw_dense.pop(raw_k)
-            mapped = _map_non_expert_key(raw_k, slot_to_block)
-            if mapped is None:
-                continue
-            packed_part.update(
-                _quantize_trunk_tensor_mlx(
-                    mapped,
-                    val,
-                    trunk_bits=trunk_bits,
-                    embed_bits=embed_bits,
-                    lm_head_bits=lm_head_bits,
-                    group_size=group_size,
+        def _write_verified_expert_field(
+            k: str,
+            match: re.Match[str],
+            raw_data: bytes | memoryview,
+            meta_dtype: str,
+            meta_shape: tuple[int, ...],
+            *,
+            touched_bids: set[int],
+            shard_spans: list[list[int]],
+            shard_expert_fields: list[list[Any]],
+        ) -> None:
+            raw_slot = int(match.group(1))
+            exp_id = int(match.group(2))
+            proj = match.group(3)
+            kind = match.group(4)
+            bid = raw_moe_slot_to_bid[raw_slot]
+            if exp_id < 0 or exp_id >= num_experts:
+                raise ValueError(f"{k}: expert_id {exp_id} out of range [0, {num_experts})")
+            field, allowed_specs = expert_src_specs[(proj, kind)]
+            if (meta_dtype, meta_shape) not in allowed_specs:
+                raise ValueError(
+                    f"{k}: unexpected expert tensor metadata dtype={meta_dtype!r} shape={meta_shape}; "
+                    f"expected one of {allowed_specs}"
                 )
-            )
+            if len(raw_data) != field.nbytes:
+                raise ValueError(f"{k}: byte mismatch {len(raw_data)} != {field.nbytes}")
+            file_off = exp_id * layout.record_stride_bytes + field.offset
+            pwrite_all(slab_fds[bid], raw_data, file_off)
+            touched_bids.add(bid)
+            shard_spans.append([bid, file_off, field.nbytes])
+            shard_expert_fields.append([bid, exp_id, field.name])
+            written_expert_fields.add((bid, exp_id, field.name))
 
-    def _write_verified_expert_field(
-        k: str,
-        match: re.Match[str],
-        raw_data: bytes | memoryview,
-        meta_dtype: str,
-        meta_shape: tuple[int, ...],
-        *,
-        touched_bids: set[int],
-        shard_spans: list[list[int]],
-        shard_expert_fields: list[list[Any]],
-    ) -> None:
-        raw_slot = int(match.group(1))
-        exp_id = int(match.group(2))
-        proj = match.group(3)
-        kind = match.group(4)
-        bid = raw_moe_slot_to_bid[raw_slot]
-        if exp_id < 0 or exp_id >= num_experts:
-            raise ValueError(f"{k}: expert_id {exp_id} out of range [0, {num_experts})")
-        field, allowed_specs = expert_src_specs[(proj, kind)]
-        if (meta_dtype, meta_shape) not in allowed_specs:
-            raise ValueError(
-                f"{k}: unexpected expert tensor metadata dtype={meta_dtype!r} shape={meta_shape}; "
-                f"expected one of {allowed_specs}"
-            )
-        if len(raw_data) != field.nbytes:
-            raise ValueError(f"{k}: byte mismatch {len(raw_data)} != {field.nbytes}")
-        file_off = exp_id * layout.record_stride_bytes + field.offset
-        pwrite_all(slab_fds[bid], raw_data, file_off)
-        touched_bids.add(bid)
-        shard_spans.append([bid, file_off, field.nbytes])
-        shard_expert_fields.append([bid, exp_id, field.name])
-        written_expert_fields.add((bid, exp_id, field.name))
-
-    try:
+        cur_in_pend_file = expected_in_pend_file
+        cur_in_pend_sha = expected_in_pend_sha
         for sh_idx, sh_name in enumerate(sorted_shards):
             part_path = trunk_parts_dir / f"part_{sh_idx:03d}.safetensors"
             if sh_name in verified_completed:
@@ -1343,6 +1553,8 @@ def repack_mistral5_mxfp4(
                 shutil.rmtree(tmp_dir)
 
             shards_state[sh_name] = {
+                "input_pending_file": cur_in_pend_file,
+                "input_pending_sha256": cur_in_pend_sha,
                 "part_sha256": part_sha,
                 "slab_sha256": shard_slab_sha,
                 "slab_spans": shard_spans,
@@ -1353,9 +1565,14 @@ def repack_mistral5_mxfp4(
                 "source_etag": source_etag,
                 "source_size": source_size,
             }
+            cur_in_pend_file = pending_file_name
+            cur_in_pend_sha = pending_sha256
             _atomic_write_text(
                 state_path,
-                json.dumps({"version": 3, "fingerprint": pack_fingerprint, "shards": shards_state}, indent=2),
+                json.dumps(
+                    {"version": _REPACK_STATE_VERSION, "fingerprint": pack_fingerprint, "shards": shards_state},
+                    indent=2,
+                ),
             )
             dt = time.perf_counter() - t0
             print(
@@ -1372,12 +1589,6 @@ def repack_mistral5_mxfp4(
             )
 
         # Verify 100% expert tensor coverage across every MoE layer, expert, and field!
-        expected_expert_fields = {
-            (bid, exp_id, field.name)
-            for bid in moe_block_indices
-            for exp_id in range(num_experts)
-            for field in layout.fields
-        }
         missing_expert_fields = sorted(expected_expert_fields - written_expert_fields)
         if missing_expert_fields:
             raise ValueError(
@@ -1422,7 +1633,10 @@ def repack_mistral5_mxfp4(
         trunk_tmp.replace(out / "trunk.safetensors")
     finally:
         for fd in slab_fds.values():
-            os.close(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     src_label = f"{hf_repo}@{pinned_revision}" if (hf_repo and pinned_revision) else (hf_repo or base_url or str(src_dir))
     manifest = SlabManifest(

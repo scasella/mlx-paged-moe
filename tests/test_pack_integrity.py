@@ -332,3 +332,194 @@ def test_noninteger_safetensors_offsets_and_shape_rejected():
         rp._validate_safetensors_tensor_meta(
             "t", {"dtype": "U8", "shape": [True], "data_offsets": [0, 1]}, data_start=16, file_size=64
         )
+
+
+def test_legacy_v3_resume_state_invalidated_and_rebuilt_cleanly(
+    source_ckpt: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """P0 regression: resuming a legacy v3 state with stale downstream shard 2 MUST invalidate and rebuild cleanly."""
+    out, ref_old, ref_new = tmp_path / "resume", tmp_path / "ref_old", tmp_path / "ref_new"
+    first, second = sorted(source_ckpt.glob("*.safetensors"))
+    idx_p = source_ckpt / "consolidated.safetensors.index.json"
+    d = json.loads(idx_p.read_text())
+    qkey = "output.qscale_weight"
+    d["weight_map"][qkey] = first.name
+    idx_p.write_text(json.dumps(d))
+    _replace_tensor(first, qkey, mx.full((512, 8), 0.25, dtype=mx.float32))
+
+    # Build initial incomplete state with both shards packed at scale 0.25
+    orig_fsync = rp._fsync_file_path
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            rp,
+            "_fsync_file_path",
+            lambda p: (_ for _ in ()).throw(OSError("stop before manifest")) if p.name.startswith("manifest.") else orig_fsync(p),
+        )
+        with pytest.raises(OSError, match="stop before manifest"):
+            rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=out)
+
+    state_p = out / "slabs" / "_repack_state.json"
+    old_state = json.loads(state_p.read_text())
+    old_shard2_rec = dict(old_state["shards"][second.name])
+    old_part1_bytes = (out / "slabs" / "_trunk_parts" / "part_001.safetensors").read_bytes()
+
+    # Mutate shard 1 qscale to 0.75, compute clean reference, and simulate a legacy v3 resume that left stale shard 2 intact
+    _replace_tensor(first, qkey, mx.full((512, 8), 0.75, dtype=mx.float32))
+    rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=ref_new)
+
+    orig_write = rp._atomic_write_text
+
+    def _fail_second_shard(path: Path, text: str) -> None:
+        if path.name == "_repack_state.json" and len(json.loads(text)["shards"]) == 2:
+            raise OSError("interrupt before shard 2")
+        return orig_write(path, text)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(rp, "_atomic_write_text", _fail_second_shard)
+        with pytest.raises(OSError, match="interrupt before shard 2"):
+            rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=out)
+
+    # Re-inject legacy v3 state containing BOTH updated shard 1 AND stale shard 2 (simulating pre-fix 231714d state)
+    cur_state = json.loads(state_p.read_text())
+    legacy_v3_shards = {
+        first.name: {k: v for k, v in cur_state["shards"][first.name].items() if not k.startswith("input_pending_")},
+        second.name: {k: v for k, v in old_shard2_rec.items() if not k.startswith("input_pending_")},
+    }
+    (out / "slabs" / "_trunk_parts" / "part_001.safetensors").write_bytes(old_part1_bytes)
+    state_p.write_text(json.dumps({"version": 3, "fingerprint": cur_state["fingerprint"], "shards": legacy_v3_shards}))
+
+    # Resume WITHOUT --force MUST invalidate legacy v3 state and match clean 0.75 reference!
+    rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=out)
+    clean = mx.load(str(ref_new / "trunk.safetensors"))
+    resumed = mx.load(str(out / "trunk.safetensors"))
+    for k, x in clean.items():
+        assert mx.array_equal(x, resumed[k]), f"Legacy v3 resume left stale trunk tensor {k}"
+    assert _slab_bytes(out) == _slab_bytes(ref_new)
+
+
+def test_v4_resume_rejects_mismatched_input_pending_chain(
+    source_ckpt: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """P0 defense-in-depth: even in v4 state, shard 2 with wrong input_pending_sha256 MUST be rejected & rebuilt."""
+    out, ref = tmp_path / "resume", tmp_path / "ref"
+    first, second = sorted(source_ckpt.glob("*.safetensors"))
+    idx_p = source_ckpt / "consolidated.safetensors.index.json"
+    d = json.loads(idx_p.read_text())
+    qkey = "output.qscale_weight"
+    d["weight_map"][qkey] = first.name
+    idx_p.write_text(json.dumps(d))
+    _replace_tensor(first, qkey, mx.full((512, 8), 0.25, dtype=mx.float32))
+
+    orig_fsync = rp._fsync_file_path
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            rp,
+            "_fsync_file_path",
+            lambda p: (_ for _ in ()).throw(OSError("stop before manifest")) if p.name.startswith("manifest.") else orig_fsync(p),
+        )
+        with pytest.raises(OSError, match="stop before manifest"):
+            rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=out)
+
+    # Corrupt shard 2's recorded input_pending_sha256 while keeping all other hashes valid
+    state_p = out / "slabs" / "_repack_state.json"
+    st = json.loads(state_p.read_text())
+    assert st["version"] == 4
+    st["shards"][second.name]["input_pending_sha256"] = "0" * 64
+    state_p.write_text(json.dumps(st))
+
+    rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=ref)
+    rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=out)
+    assert _slab_bytes(out) == _slab_bytes(ref)
+    clean = mx.load(str(ref / "trunk.safetensors"))
+    resumed = mx.load(str(out / "trunk.safetensors"))
+    for k, x in clean.items():
+        assert mx.array_equal(x, resumed[k])
+
+
+def test_force_preserves_pack_on_bad_index_entries_missing_norm_and_null_special_tokens(
+    source_ckpt: Path, tmp_path: Path
+):
+    """P0 regression: --force MUST validate index types, required coverage, and tekken structure BEFORE deleting live pack."""
+    out = tmp_path / "out"
+    rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=out)
+    orig_manifest = (out / "slabs" / "manifest.json").read_bytes()
+    orig_trunk = (out / "trunk.safetensors").read_bytes()
+
+    # 1. List-valued shard reference in weight_map -> ValueError BEFORE touching live pack
+    bad_list_src = tmp_path / "bad_list_shard"
+    _build_synthetic_mistral5_checkpoint(bad_list_src, seed=21)
+    idx_p = bad_list_src / "consolidated.safetensors.index.json"
+    idx_d = json.loads(idx_p.read_text())
+    idx_d["weight_map"]["norm.weight"] = [idx_d["weight_map"]["norm.weight"]]
+    idx_p.write_text(json.dumps(idx_d))
+    with pytest.raises(ValueError, match="Invalid shard reference"):
+        rp.repack_mistral5_mxfp4(src_dir=bad_list_src, out_dir=out, force=True)
+    assert (out / "slabs" / "manifest.json").read_bytes() == orig_manifest
+    assert (out / "trunk.safetensors").read_bytes() == orig_trunk
+
+    # 2. Missing norm.weight in index -> ValueError BEFORE touching live pack
+    bad_norm_src = tmp_path / "bad_missing_norm"
+    _build_synthetic_mistral5_checkpoint(bad_norm_src, seed=22)
+    idx_p2 = bad_norm_src / "consolidated.safetensors.index.json"
+    idx_d2 = json.loads(idx_p2.read_text())
+    del idx_d2["weight_map"]["norm.weight"]
+    idx_p2.write_text(json.dumps(idx_d2))
+    with pytest.raises(ValueError, match="Incomplete or mismatched trunk weights"):
+        rp.repack_mistral5_mxfp4(src_dir=bad_norm_src, out_dir=out, force=True)
+    assert (out / "slabs" / "manifest.json").read_bytes() == orig_manifest
+    assert (out / "trunk.safetensors").read_bytes() == orig_trunk
+
+    # 3. tekken.json with special_tokens: null -> ValueError BEFORE touching live pack (never publish unloadable pack)
+    bad_tok_null = tmp_path / "bad_tok_null"
+    _build_synthetic_mistral5_checkpoint(bad_tok_null, seed=23)
+    tok_p = bad_tok_null / "tekken.json"
+    tok_d = json.loads(tok_p.read_text())
+    tok_d["special_tokens"] = None
+    tok_p.write_text(json.dumps(tok_d))
+    with pytest.raises(ValueError, match="special_tokens"):
+        rp.repack_mistral5_mxfp4(src_dir=bad_tok_null, out_dir=out, force=True)
+    assert (out / "slabs" / "manifest.json").read_bytes() == orig_manifest
+    assert (out / "trunk.safetensors").read_bytes() == orig_trunk
+
+
+def test_failed_pruning_state_write_does_not_leak_slab_fds(
+    source_ckpt: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Fault-injection regression: failed pruning-state write during resume MUST close all opened slab fds."""
+    import os
+
+    out = tmp_path / "out_fd"
+    _stop_after_first_shard(source_ckpt, out)
+    # Trigger shard 1 invalidation on resume by mutating source checkpoint
+    _build_synthetic_mistral5_checkpoint(source_ckpt, seed=999)
+
+    opened_slab_fds: set[int] = set()
+    ever_opened_slab_fds: list[int] = []
+    orig_open = os.open
+    orig_close = os.close
+
+    def _track_open(path, flags, *args, **kwargs):
+        fd = orig_open(path, flags, *args, **kwargs)
+        if str(path).endswith(".slab"):
+            opened_slab_fds.add(fd)
+            ever_opened_slab_fds.append(fd)
+        return fd
+
+    def _track_close(fd):
+        opened_slab_fds.discard(fd)
+        return orig_close(fd)
+
+    def _fail_prune_write(path: Path, text: str) -> None:
+        if path.name == "_repack_state.json":
+            raise OSError("injected pruning-state write failure")
+        path.write_text(text)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(rp.os, "open", _track_open)
+        mp.setattr(rp.os, "close", _track_close)
+        mp.setattr(rp, "_atomic_write_text", _fail_prune_write)
+        with pytest.raises(OSError, match="injected pruning-state write failure"):
+            rp.repack_mistral5_mxfp4(src_dir=source_ckpt, out_dir=out)
+
+    assert len(ever_opened_slab_fds) >= 2, "Expected at least 2 slab fds to be opened before failure"
+    assert opened_slab_fds == set(), f"Leaked open slab file descriptors: {opened_slab_fds}"

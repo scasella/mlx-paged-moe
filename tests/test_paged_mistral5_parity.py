@@ -9,6 +9,7 @@ shortcut router-ahead async NVMe prefetch.
 
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 
@@ -86,7 +87,25 @@ def _build_synthetic_mistral5_checkpoint(src_dir: Path, seed: int = 20261221) ->
         },
     }
     (src_dir / "params.json").write_text(json.dumps(params, indent=2))
-    (src_dir / "tekken.json").write_text(json.dumps({"config": {"default_vocab_size": 512}, "special_tokens": [], "vocab": []}))
+    tekken_payload = {
+        "config": {
+            "pattern": r"[^\s]+|\s+",
+            "num_vocab_tokens": 512,
+            "default_vocab_size": 512,
+            "default_num_special_tokens": 256,
+            "version": "v7",
+        },
+        "special_tokens": [
+            {"rank": 0, "token_str": "<unk>", "is_control": True},
+            {"rank": 1, "token_str": "<s>", "is_control": True},
+            {"rank": 2, "token_str": "</s>", "is_control": True},
+        ],
+        "vocab": [
+            {"rank": i, "token_bytes": base64.b64encode(bytes([i])).decode("ascii"), "token_str": None}
+            for i in range(256)
+        ],
+    }
+    (src_dir / "tekken.json").write_text(json.dumps(tekken_payload))
 
     mx.random.seed(seed)
     d = params["dim"]
