@@ -2,6 +2,8 @@
 
 Dynamic-SLRU NVMe-paged **native-`MXFP4` MoE** inference engine for Apple Silicon **MLX**, built and verified end-to-end on **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (`95.2B` total / `6.7B` active, 28 MoE layers × 512 native-`MXFP4` experts, top-10, 3-stream wide residuals, Gated DeltaProduct + DSA `topk=2048`) on a **24 GB Apple M4 Pro MacBook Pro** without re-quantizing routed experts.
 
+> **Pre-packed weights on Hugging Face:** Ready-to-run NemoChonk-Nano-95B native-`MXFP4` slabs + `q6`/`q8` trunk (`48.88 GiB`) are hosted at **[`scasella91/NemoChonk-Nano-95B-A7B-Preview-mlx-paged-mxfp4`](https://huggingface.co/scasella91/NemoChonk-Nano-95B-A7B-Preview-mlx-paged-mxfp4)** so you can skip repacking with a single `hf download`.
+>
 > **Precision scope:** Routed `MXFP4` experts (`44.625 GiB` across 28 slabs by layout math: `28 × 512 × 3,342,336 B`) are preserved **byte-for-byte without double-quantization**. By default, `pack` quantizes the dense attention/shared trunk to MLX affine `q6` and embeddings/`lm_head` to `q8` (`4.22 GiB` on local pack, keeping routers and scalar gates in native BF16); pass `--trunk-bits 0 --embed-bits 0 --lm-head-bits 0` for an all-BF16 trunk.
 >
 > **Hardware scope:** All live 95.2B measurements below were collected on a **24 GB Apple M4 Pro** (`17.76 GiB` default Metal `recommendedMaxWorkingSetSize`). Auto-sizing projects `45 / 135 / 476 / 512` slots/layer on `24 / 32 / 64 / 128 GiB` Macs (unverified on hardware beyond 24 GB M4 Pro); 16 GB Macs require an explicit `--slots` override (e.g., `--slots 8`) because the default `min_slots=16` exceeds the 16 GB auto-sized budget.
@@ -70,7 +72,12 @@ uv pip install -e ".[dev,bench]"
 uv pip check
 pytest
 
-# 1. Stream-pack NemoChonk-Nano-95B from Hugging Face via verified HTTP Range (~53.1 GiB est. peak / 48.84 GiB weights)
+# 1A. Fastest: download pre-packed NemoChonk-Nano-95B weights from Hugging Face (48.88 GiB, no repack step)
+HF_XET_HIGH_PERFORMANCE=1 hf download \
+  scasella91/NemoChonk-Nano-95B-A7B-Preview-mlx-paged-mxfp4 \
+  --local-dir ./models/nemochonk-nano-paged
+
+# 1B. Or stream-pack directly from Mistral's official repo via verified HTTP Range (~53.1 GiB est. peak / 48.84 GiB weights)
 mlx-paged-moe pack \
   --repo mistralai/NemoChonk-Nano-95B-A7B-Preview \
   --out-dir ./models/nemochonk-nano-paged
