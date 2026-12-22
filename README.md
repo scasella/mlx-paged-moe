@@ -74,9 +74,16 @@ Measured on the same **24 GB Apple M4 Pro** (`llama.cpp` `master` Metal build wi
 | **`slots=45` (auto), 2-tier L1+L2 UBC, `prefetch=ON`** | **`8.43 GiB`** | **`2.51 s` (`10.35 tok/s`)** | **`5.8–8.8 tok/s`** | **`1.73×` prefill / `1.31×` cold decode**, bit-exact text |
 | `slots=32` / `24`, 2-tier L1+L2 UBC, `prefetch=ON` | `7.29 / 6.60 GiB` | `2.33 / 2.35 s` | **`8.52 / 8.30 tok/s`** (warm) | Low enough Metal footprint for 16 GB MacBooks |
 
-## Quickstart
+## Installation & Quickstart
+
+Requires macOS on Apple Silicon (M1–M4) and Python `>= 3.11` (`mlx-vlm` is pinned in `pyproject.toml` to the verified commit supporting `mistral5`).
 
 ```bash
+# 0. Install in a fresh virtualenv and verify the 14-test unit suite
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev,bench]"
+pytest
+
 # 1. Stream-pack NemoChonk-Nano-95B directly from HuggingFace via HTTP Range (zero temp shards!)
 mlx-paged-moe pack \
   --repo mistralai/NemoChonk-Nano-95B-A7B-Preview \
@@ -97,3 +104,27 @@ mlx-paged-moe generate \
   --model-dir ./models/nemochonk-nano-paged \
   --prompt "Prove there are infinitely many primes."
 ```
+
+## Reproducing the Benchmarks
+
+All benchmark scripts resolve paths relative to the repository root (overridable via `--model-dir` / `--out-json`):
+
+```bash
+# v3 lookahead F_NOCACHE A/B + 4k/16k attn_chunk_size sweep + pressure governor
+python scripts/bench_v3_lookahead_and_chunk.py
+
+# Apples-to-apples 20 GSM8K + 4k/8k --think needles
+python scripts/bench_v3_apples_to_apples.py
+
+# Optional: compare any NemoChonk GGUF (e.g. UD-IQ2_XXS or ggml-org MXFP4) via llama.cpp master
+python scripts/bench_llamacpp_gguf.py \
+  --gguf /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+  --label ggml_mxfp4 \
+  --out-json results/llamacpp_mxfp4.json
+```
+
+> **Roadmap note:** `ggml-org`'s `49.72 GiB` native-`MXFP4` GGUF baseline is pending a follow-up run (coexisting alongside the `48.84 GiB` packed slabs exceeded our 460 GB SSD headroom). PRs contributing `results/llamacpp_mxfp4.json` from 1 TB+ Apple Silicon Macs using `scripts/bench_llamacpp_gguf.py` are very welcome.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

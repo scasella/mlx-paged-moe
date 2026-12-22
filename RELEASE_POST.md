@@ -28,31 +28,44 @@ Instead of throwing away precision, **`mlx-paged-moe`** leaves every routed expe
 
 ## Measured Results on Apple M4 Pro 24 GB (Zero `sysctl` Tweaks)
 
-> *Note: `ggml-org` `MXFP4` GGUF (`49.72 GiB`) and clean-desktop `mlx-paged-moe` v3 GSM8K/`8k` re-run columns will be filled in immediately after the final 3-way run completes.*
+Compared head-to-head on the same **24 GB Apple M4 Pro** against `llama.cpp` `master` (Metal + `nemochonk` support) running Unsloth's `24.92 GiB` `UD-IQ2_XXS` GGUF on the exact same 20 GSM8K problems (`000–019`) and `4k`/`8k` `--think` needle prompts. Because `llama.cpp`'s default `-fit on -ngl auto` thrashed at **`0.10 tok/s`** (`9.78 s/tok`) and `-fit on -fitt 8192` hit `2.76 tok/s` (`16.45 GiB` wired, pressure `lvl=2`), we report `llama.cpp`'s strongest 24 GB mode (`--cpu-moe -ngl 99 -fit off -lm mmap`).
 
-| Metric (Apple M4 Pro 24 GB) | `mlx-paged-moe` v3 (Native `MXFP4`) | `llama.cpp --cpu-moe` (`UD-IQ2_XXS`) | `llama.cpp` (`ggml-org` `MXFP4`) |
-| :--- | :---: | :---: | :---: |
-| **Disk footprint** | `48.84 GiB` | **`24.92 GiB`** | `49.72 GiB` |
-| **Expert precision / Teacher KL** | **Native `MXFP4` (`KL ≈ 0.00`)** | 2-bit (`KL = 0.2286`) | Native `MXFP4` |
-| **Default 24 GB behavior** | **Auto-sized + pressure governor** | `-fit on` thrashes (`0.10 tok/s`); needs `--cpu-moe` | *[TBD]* |
-| **GSM8K (`000–019`) accuracy** | **`18/20`** (matches native teacher) | `18/20` (arithmetic fail on `002`) | *[TBD]* |
-| **GSM8K tokens / decode wall time** | **`3,077t` / `521.2 s`** *(clean re-run TBD)* | `5,502t` / `873.7 s` (`5` hit `384t` cap) | *[TBD]* |
-| **Cold-start decode (`0%` UBC / cold)** | **`6.61 tok/s`** (`F_NOCACHE=True`) | `3.08 tok/s` (`items 0–5`) | *[TBD]* |
-| **Warmed short-context decode** | `7.20 tok/s` (`7.56–8.34` peak) | **`9.71 tok/s` (`9.02–13.86` peak)** | *[TBD]* |
-| **`4k` `--think` prefill (`4,060–4,072t`)** | **`214.2 tok/s` (`18.96 s`)** (`8.07 GiB` peak) | `17.74 tok/s` (`229.51 s` = `3.8 min`) | *[TBD]* |
-| **`4k` `--think` post-prefill decode** | **`8.12 tok/s`** (`chunk=512`) / `7.36` (`1024`) | `6.39 tok/s` | *[TBD]* |
-| **`8k` `--think` prefill (`8,155–8,166t`)** | **`260.2 tok/s` (`31.34 s`)** *(v3 clean TBD)* | `18.03 tok/s` (`452.84 s` = `7.5 min`) | *[TBD]* |
-| **`16k` `--think` prefill / decode** | **`300.5 tok/s` (`54.40 s`) / `7.44 tok/s`** (`9.80 GiB` peak) | — | — |
+| Metric (Apple M4 Pro 24 GB) | `mlx-paged-moe` v3 (Native `MXFP4`) | `llama.cpp --cpu-moe` (`UD-IQ2_XXS`) |
+| :--- | :---: | :---: |
+| **Disk footprint** | `48.84 GiB` | **`24.92 GiB`** |
+| **Expert precision / Teacher KL** | **Native `MXFP4` (`KL ≈ 0.00`)** | 2-bit (`KL = 0.2286`) |
+| **Default 24 GB behavior** | **Auto-sized + live pressure governor** | Default `-fit on` thrashes (`0.10 tok/s`); needs `--cpu-moe` |
+| **GSM8K (`000–019`) accuracy** | **`18/20` (`90.0%`)** (exact match to native teacher) | `18/20` (`90.0%`) (arithmetic fail on `002`) |
+| **GSM8K total tokens / decode wall time** | **`3,077` toks / `521.2 s`** (`2` hit `384t` cap)* | `5,502` toks / `873.7 s` (`5` hit `384t` cap) |
+| **Cold-start decode (`0%` UBC / cold)** | **`6.61 tok/s`** (`F_NOCACHE=True`) | `3.08 tok/s` (`items 0–5`) |
+| **Warmed short-context decode** | `7.20 tok/s` (`7.56–8.34` peak) | **`9.71 tok/s` (`9.02–13.86` peak)** |
+| **`4k` `--think` prefill (`4,060–4,072t`)** | **`214.2 tok/s` (`18.96 s`)** (`8.07 GiB` peak, `chunk=512`) | `17.74 tok/s` (`229.51 s` = `3.8 min`) |
+| **`4k` `--think` post-prefill decode** | **`8.12 tok/s`** (`chunk=512`) / `7.36` (`1024`) | `6.39 tok/s` |
+| **`8k` `--think` prefill (`8,155–8,166t`)** | **`260.2 tok/s` (`31.34 s`)** (clean v2)** | `18.03 tok/s` (`452.84 s` = `7.5 min`) |
+| **`8k` `--think` post-prefill decode** | `6.60 tok/s` (clean v2)** | **`7.80 tok/s`** |
+| **`16k` `--think` prefill / decode** | **`300.5 tok/s` (`54.40 s`) / `7.44 tok/s`** (`9.80 GiB` peak) | — |
+
+*\*During `mlx-paged-moe` v3 GSM8K, items `001–010` ran through an external desktop memory-pressure spike (`5.0–8.5 GiB` compressor, `lvl=2–4`); the pressure governor throttled `slots` `45 → 16` (`5.90 tok/s` full-20 weighted mean) and recovered smoothly to `slots=45` (`7.56–8.34 tok/s` on `012–017`).*
+*\*\*On v3 cold-start under heavy concurrent desktop load (`11 GiB` Blender + `2.3 GiB` iOS Simulator on the same 24 GB Mac), `mlx-paged-moe` v3 still passed both `4k` and `8k` needles at **`7.77 / 9.55 GiB`** peak Metal (`161.4 / 104.7 tok/s` prefill — still `5.8×–9.1×` faster than clean-desktop `--cpu-moe`).*
 
 ## Honest Trade-offs: Where Each Approach Wins
 
 - **Use `mlx-paged-moe` when** you want **zero-loss native `MXFP4` fidelity**, **fast `4k–16k` long-context prefill (`12×–14×` faster than `--cpu-moe`)**, predictable cold-start throughput (`6.6 tok/s` even at `0%` UBC), and zero-config safety alongside desktop apps.
 - **Use `llama.cpp --cpu-moe` (`UD-IQ2_XXS`) when** SSD space is tight (`24.9 GiB` vs `48.8 GiB`) and your workload is short-context chat in a narrow domain where 2-bit experts warm into macOS UBC (`9–13.9 tok/s`), provided you can tolerate higher verbosity (`1.79×` tokens on GSM8K), 2-bit quality drift, and `3.8–7.5 min` long-context CPU prefills.
 
+## Next Baseline & Reproducibility
+
+We have not yet benchmarked `ggml-org`'s `49.72 GiB` native-`MXFP4` GGUF under `llama.cpp` `mmap` because coexisting alongside the `48.84 GiB` packed slabs exceeded free space on our 460 GB SSD; we will add that 3-way column in a follow-up update, and `scripts/bench_llamacpp_gguf.py` is included in the repo for anyone on a 1 TB+ Apple Silicon Mac who wants to reproduce or contribute it.
+
 ## Try It Locally
 
 ```bash
-pip install -e ".[bench]"
+git clone https://github.com/<your-username>/mlx-paged-moe.git
+cd mlx-paged-moe
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev,bench]"
+pytest
+
 mlx-paged-moe pack --repo mistralai/NemoChonk-Nano-95B-A7B-Preview --out-dir ./models/nemochonk-nano-paged
 mlx-paged-moe chat --model-dir ./models/nemochonk-nano-paged --temp 0.6 --top-p 0.95 --think
 mlx-paged-moe serve --model-dir ./models/nemochonk-nano-paged --host 127.0.0.1 --port 8000
