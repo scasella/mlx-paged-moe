@@ -739,3 +739,34 @@ def test_session_tokenizer_enforces_model_vocab_size_and_trailing_ranks(
     (big_tok_dir / "params.json").write_text((out / "params.json").read_text())
     with pytest.raises(ValueError, match="exceeds model vocab_size"):
         TekkenChatTokenizer(big_tok_dir / "tekken.json")
+
+    # 3. Cross-model enforcement: tokenizer validated with 768-token sibling (trailing rank -> ID 512)
+    #    OR num_vocab_tokens=768 MUST be rejected by ConversationSession against a 512-row model!
+    lm, store, paged = load_paged_mistral5(out, slots_per_layer=4)
+    try:
+        # Case A: trailing rank 256 (ID 512) valid under 768-token sibling params.json, invalid for 512-row lm
+        tr_dir = tmp_path / "cross_trailing"
+        tr_dir.mkdir()
+        tr_params = json.loads((out / "params.json").read_text())
+        tr_params["vocab_size"] = 768
+        (tr_dir / "params.json").write_text(json.dumps(tr_params))
+        tr_tok_d = json.loads((out / "tekken.json").read_text())
+        tr_tok_d["vocab"].append({"rank": 256, "token_bytes": "YWI=", "token_str": None})
+        (tr_dir / "tekken.json").write_text(json.dumps(tr_tok_d))
+        tr_tok = TekkenChatTokenizer(tr_dir / "tekken.json")
+        assert tr_tok.required_vocab_size == 513
+        with pytest.raises(ValueError, match="required_vocab_size"):
+            ConversationSession(lm, tr_tok, paged)
+
+        # Case B: standalone tokenizer with num_vocab_tokens=768, default_vocab_size=512 -> rejected by 512-row lm
+        cnt_dir = tmp_path / "cross_count"
+        cnt_dir.mkdir()
+        cnt_tok_d = json.loads((out / "tekken.json").read_text())
+        cnt_tok_d["config"]["num_vocab_tokens"] = 768
+        (cnt_dir / "tekken.json").write_text(json.dumps(cnt_tok_d))
+        cnt_tok = TekkenChatTokenizer(cnt_dir / "tekken.json")
+        assert cnt_tok.required_vocab_size == 768
+        with pytest.raises(ValueError, match="required_vocab_size"):
+            ConversationSession(lm, cnt_tok, paged)
+    finally:
+        store.close()

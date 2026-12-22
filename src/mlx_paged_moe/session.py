@@ -27,11 +27,11 @@ def validate_tekken_dict(
     *,
     model_vocab_size: int | None = None,
     source: str = "tekken.json",
-) -> tuple[dict[str, Any], int, int, dict[str, int]]:
+) -> tuple[dict[str, Any], int, int, dict[str, int], int]:
     """Strictly validate a decoded tekken.json dict against optional model vocab_size.
 
     Shared by both `repack.py` (preflight before `--force`) and `TekkenChatTokenizer` (runtime load).
-    Returns `(config, default_vocab_size, default_num_special_tokens, special_map)`.
+    Returns `(config, default_vocab_size, default_num_special_tokens, special_map, required_vocab_size)`.
     """
     if not isinstance(raw, dict):
         raise ValueError(f"{source}: tekken.json must decode to a JSON object")
@@ -51,6 +51,7 @@ def validate_tekken_dict(
         raise ValueError(
             f"{source}: config.default_vocab_size ({vocab_size}) exceeds model vocab_size ({model_vocab_size})"
         )
+    required_vocab_size = vocab_size
 
     if "num_vocab_tokens" in cfg:
         num_vocab_tokens = _require_strict_int_val(cfg.get("num_vocab_tokens"), f"{source}: config.num_vocab_tokens")
@@ -60,6 +61,7 @@ def validate_tekken_dict(
             raise ValueError(
                 f"{source}: config.num_vocab_tokens ({num_vocab_tokens}) exceeds model vocab_size ({model_vocab_size})"
             )
+        required_vocab_size = max(required_vocab_size, num_vocab_tokens)
 
     n_special = _require_strict_int_val(
         cfg.get("default_num_special_tokens", 1000), f"{source}: config.default_num_special_tokens"
@@ -95,6 +97,7 @@ def validate_tekken_dict(
                 raise ValueError(f"{source}: duplicate special_tokens rank {rank}")
             seen_st_ranks.add(rank)
             special_map[st["token_str"]] = rank
+            required_vocab_size = max(required_vocab_size, rank + 1)
 
     vocab = raw.get("vocab")
     if not isinstance(vocab, list):
@@ -121,12 +124,13 @@ def validate_tekken_dict(
             raise ValueError(
                 f"{source}: vocab[{idx_v}].rank ({rank}) out of range [0, {max_total_rank})"
             )
+        required_vocab_size = max(required_vocab_size, n_special + rank + 1)
         try:
             base64.b64decode(entry["token_bytes"], validate=True)
         except Exception as exc:
             raise ValueError(f"{source}: vocab[{idx_v}].token_bytes is invalid base64: {exc}") from exc
 
-    return cfg, vocab_size, n_special, special_map
+    return cfg, vocab_size, n_special, special_map, required_vocab_size
 
 
 class TekkenChatTokenizer:
@@ -149,11 +153,12 @@ class TekkenChatTokenizer:
                         params_obj["vocab_size"], f"{params_path}: vocab_size"
                     )
 
-        cfg, vocab_size, n_special, self.special_map = validate_tekken_dict(
+        cfg, vocab_size, n_special, self.special_map, required_vocab_size = validate_tekken_dict(
             raw, model_vocab_size=model_vocab_size, source=str(tekken_path)
         )
         self.vocab_size = vocab_size
         self.model_vocab_size = model_vocab_size
+        self.required_vocab_size = required_vocab_size
         self.think_start_id = self.special_map.get("[THINK]")
         self.think_end_id = self.special_map.get("[/THINK]")
         self.inst_id = self.special_map.get("[INST]")
@@ -195,6 +200,9 @@ class TekkenChatTokenizer:
             raise ValueError(f"{tekken_path}: tokenizer eos_id ({self.eos_id}) out of range [0, {limit})")
         if self.n_words > limit:
             raise ValueError(f"{tekken_path}: tokenizer n_words ({self.n_words}) exceeds vocab limit ({limit})")
+        self.required_vocab_size = max(
+            self.required_vocab_size, self.n_words, self.bos_id + 1, self.eos_id + 1
+        )
 
     def encode(self, text: str, *, add_bos: bool = False) -> list[int]:
         if not text:
@@ -371,7 +379,7 @@ class ConversationSession:
             if embed_w is not None and len(getattr(embed_w, "shape", ())) >= 1:
                 self._model_vocab_size = int(embed_w.shape[0])
         if self._model_vocab_size is not None:
-            for attr in ("vocab_size", "n_words"):
+            for attr in ("vocab_size", "n_words", "required_vocab_size"):
                 tok_vs = getattr(tok, attr, None)
                 if isinstance(tok_vs, int) and not isinstance(tok_vs, bool) and tok_vs > self._model_vocab_size:
                     raise ValueError(
