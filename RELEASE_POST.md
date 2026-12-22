@@ -2,6 +2,10 @@
 
 Today we are open-sourcing **`mlx-paged-moe`**, a dynamic-SLRU NVMe-paged inference engine for native-`MXFP4` Mixture-of-Experts models on Apple Silicon MLX, built and verified end-to-end on **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (`95.2B` total / `6.7B` active, 28 MoE layers × 512 routed experts, top-10, 3-stream wide residuals, Gated DeltaProduct + DSA `topk=2048`).
 
+![mlx-paged-moe M4 Pro 24 GB benchmark comparison](https://raw.githubusercontent.com/scasella/mlx-paged-moe/main/assets/benchmark_m4pro_24gb.png)
+
+> **Pre-packed Hugging Face weights:** Skip repacking and download the ready-to-run `48.88 GiB` native-`MXFP4` slabs + `q6`/`q8` trunk directly from **[`scasella91/NemoChonk-Nano-95B-A7B-Preview-mlx-paged-mxfp4`](https://huggingface.co/scasella91/NemoChonk-Nano-95B-A7B-Preview-mlx-paged-mxfp4)**.
+
 Instead of double-quantizing already-`MXFP4` routed experts down to 2 bits to fit inside 24 GB unified memory, **`mlx-paged-moe`** preserves every routed expert **byte-for-byte in native `MXFP4`** (`44.625 GiB` across 28 slabs by layout math; dense trunk quantized to affine `q6` and embeddings/`lm_head` to `q8` at `4.22 GiB` on local pack, with an optional all-BF16 trunk via `--trunk-bits 0 --embed-bits 0 --lm-head-bits 0`) and treats Apple Silicon unified memory as a **2-tier cache over NVMe slabs**:
 
 1. **L1 Wired Metal SLRU + Live macOS Pressure Governor (`cache.py`):** Per-expert 4-tensor MLX tuples give `O(1)` eviction, sized to leave clean unwired RAM for macOS and the L2 Unified Buffer Cache (`45` slots/layer on a 24 GB M4 Pro → `3.922 GiB` max L1 cache + `4.221 GiB` trunk active Metal in `results/live_m4pro_nemochonk.json`). A live `MemoryPressureGovernor` polls Mach `host_statistics64` + `kern.memorystatus_vm_pressure_level` to throttle SLRU capacity (`45 → 16–28` slots) under memory pressure and smoothly recover while preserving the protected/probation split.
@@ -54,7 +58,12 @@ uv pip install -e ".[dev,bench]"
 uv pip check
 pytest
 
+# Option A (fastest): download pre-packed weights from Hugging Face (48.88 GiB, no repack step)
+HF_XET_HIGH_PERFORMANCE=1 hf download scasella91/NemoChonk-Nano-95B-A7B-Preview-mlx-paged-mxfp4 --local-dir ./models/nemochonk-nano-paged
+
+# Option B: stream-pack directly from Mistral's official repo via verified HTTP Range
 mlx-paged-moe pack --repo mistralai/NemoChonk-Nano-95B-A7B-Preview --out-dir ./models/nemochonk-nano-paged
+
 mlx-paged-moe chat --model-dir ./models/nemochonk-nano-paged --temp 0.6 --top-p 0.95 --think
 mlx-paged-moe serve --model-dir ./models/nemochonk-nano-paged --host 127.0.0.1 --port 8000
 ```

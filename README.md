@@ -2,6 +2,8 @@
 
 Dynamic-SLRU NVMe-paged **native-`MXFP4` MoE** inference engine for Apple Silicon **MLX**, built and verified end-to-end on **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** (`95.2B` total / `6.7B` active, 28 MoE layers × 512 native-`MXFP4` experts, top-10, 3-stream wide residuals, Gated DeltaProduct + DSA `topk=2048`) on a **24 GB Apple M4 Pro MacBook Pro** without re-quantizing routed experts.
 
+![mlx-paged-moe M4 Pro 24 GB benchmark comparison](assets/benchmark_m4pro_24gb.png)
+
 > **Pre-packed weights on Hugging Face:** Ready-to-run NemoChonk-Nano-95B native-`MXFP4` slabs + `q6`/`q8` trunk (`48.88 GiB`) are hosted at **[`scasella91/NemoChonk-Nano-95B-A7B-Preview-mlx-paged-mxfp4`](https://huggingface.co/scasella91/NemoChonk-Nano-95B-A7B-Preview-mlx-paged-mxfp4)** so you can skip repacking with a single `hf download`.
 >
 > **Precision scope:** Routed `MXFP4` experts (`44.625 GiB` across 28 slabs by layout math: `28 × 512 × 3,342,336 B`) are preserved **byte-for-byte without double-quantization**. By default, `pack` quantizes the dense attention/shared trunk to MLX affine `q6` and embeddings/`lm_head` to `q8` (`4.22 GiB` on local pack, keeping routers and scalar gates in native BF16); pass `--trunk-bits 0 --embed-bits 0 --lm-head-bits 0` for an all-BF16 trunk.
